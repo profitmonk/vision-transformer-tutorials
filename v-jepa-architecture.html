@@ -140,23 +140,6 @@
     .progress-fill.finetuning{background:#fd7e14}
     .progress-fill.evaluation{background:#28a745}
     @keyframes pulse{0%{transform:scale(1);opacity:.8}50%{transform:scale(1.05);opacity:1}100%{transform:scale(1);opacity:.8}}
-    @keyframes gravity {
-      0% { 
-        left: 20%; 
-        top: 10%; 
-        transform: translate(-50%, -50%);
-      }
-      50% { 
-        left: 50%; 
-        top: 85%; 
-        transform: translate(-50%, -50%);
-      }
-      100% { 
-        left: 80%; 
-        top: 60%; 
-        transform: translate(-50%, -50%);
-      }
-    }
     
     /* Collision animation */
     @keyframes collision {
@@ -232,6 +215,138 @@
         transform: translate(-50%, -50%) rotate(360deg);
       }
     }
+    @keyframes gravity {
+  0% { 
+    left: 15%; 
+    top: 10%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  /* Falling phase - parabolic trajectory */
+  25% { 
+    left: 35%; 
+    top: 40%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  50% { 
+    left: 55%; 
+    top: 75%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  /* Impact moment */
+  52% { 
+    left: 58%; 
+    top: 85%; 
+    transform: translate(-50%, -50%) scale(1.3); /* Squash on impact */
+  }
+  54% { 
+    left: 60%; 
+    top: 83%; 
+    transform: translate(-50%, -50%) scale(0.8, 1.4); /* Stretch effect */
+  }
+  /* Bounce phase - smaller arc */
+  70% { 
+    left: 70%; 
+    top: 60%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  85% { 
+    left: 80%; 
+    top: 75%; 
+    transform: translate(-50%, -50%) scale(1.1); /* Smaller squash */
+  }
+  87% { 
+    left: 82%; 
+    top: 80%; 
+    transform: translate(-50%, -50%) scale(0.9, 1.2);
+  }
+  /* Final settle */
+  100% { 
+    left: 85%; 
+    top: 85%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+/* Alternative: Pure vertical gravity drop */
+@keyframes gravity_vertical {
+  0% { 
+    left: 50%; 
+    top: 10%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  /* Accelerating fall */
+  30% { 
+    left: 50%; 
+    top: 40%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  60% { 
+    left: 50%; 
+    top: 70%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+  /* Impact */
+  75% { 
+    left: 50%; 
+    top: 85%; 
+    transform: translate(-50%, -50%) scale(1.4, 0.7); /* Squash */
+  }
+  /* Bounce */
+  85% { 
+    left: 50%; 
+    top: 60%; 
+    transform: translate(-50%, -50%) scale(0.8, 1.3); /* Stretch */
+  }
+  92% { 
+    left: 50%; 
+    top: 78%; 
+    transform: translate(-50%, -50%) scale(1.2, 0.8); /* Small squash */
+  }
+  /* Settle */
+  100% { 
+    left: 50%; 
+    top: 85%; 
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+/* Parabolic projectile motion */
+@keyframes projectile {
+  0% { 
+    left: 10%; 
+    top: 60%; 
+    transform: translate(-50%, -50%) scale(1) rotate(0deg);
+  }
+  /* Rising arc */
+  20% { 
+    left: 25%; 
+    top: 30%; 
+    transform: translate(-50%, -50%) scale(1) rotate(45deg);
+  }
+  /* Peak */
+  40% { 
+    left: 50%; 
+    top: 15%; 
+    transform: translate(-50%, -50%) scale(1) rotate(90deg);
+  }
+  /* Falling arc */
+  70% { 
+    left: 75%; 
+    top: 45%; 
+    transform: translate(-50%, -50%) scale(1) rotate(135deg);
+  }
+  /* Impact */
+  85% { 
+    left: 90%; 
+    top: 80%; 
+    transform: translate(-50%, -50%) scale(1.3, 0.7) rotate(180deg);
+  }
+  100% { 
+    left: 90%; 
+    top: 85%; 
+    transform: translate(-50%, -50%) scale(1) rotate(180deg);
+  }
+}
     .pulsing{animation:pulse 2s ease-in-out infinite}
     .physics-demo{animation:physics 4s ease-in-out infinite}
     .slider-container{margin:15px 0}
@@ -2863,32 +2978,39 @@ def train_vjepa_vla_system(vjepa_vla_controller, robot_data_loader, num_epochs=1
     }
 
     function runPhysicsSimulation() {
-        const scenario = document.getElementById('physicsScenario').value;
-        const accuracy = document.getElementById('physicsAccuracy').value;
-        const physicsObject = document.getElementById('physicsObject');
-        const analysis = document.getElementById('physicsAnalysis');
+      const scenario = document.getElementById('physicsScenario').value;
+      const accuracy = document.getElementById('physicsAccuracy').value;
+      const physicsObject = document.getElementById('physicsObject');
+      const analysis = document.getElementById('physicsAnalysis');
+    
+      // Reset object
+      physicsObject.className = 'physics-object';
+      physicsObject.style.animation = 'none';
       
-        // Reset object
-        physicsObject.className = 'physics-object';
-        physicsObject.style.animation = 'none';
-        
-        // Apply scenario-specific styling and animation
-        if (scenario === 'gravity') {
-          physicsObject.classList.add('ball');
-          physicsObject.style.animation = 'gravity 3s ease-in-out infinite';
-        } else if (scenario === 'collision') {
-          physicsObject.classList.add('block');
-          physicsObject.style.animation = 'collision 2s ease-in-out infinite';
-        } else if (scenario === 'pendulum') {
-          physicsObject.classList.add('pendulum');
-          physicsObject.style.animation = 'pendulum 4s ease-in-out infinite';
-        } else if (scenario === 'fluid') {
-          physicsObject.classList.add('ball');
-          physicsObject.style.animation = 'physics 5s ease-in-out infinite';
-        } else if (scenario === 'occlusion') {
-          physicsObject.classList.add('ball');
-          physicsObject.style.animation = 'gravity 4s linear infinite';
+      // Apply scenario-specific styling and animation
+      if (scenario === 'gravity') {
+        physicsObject.classList.add('ball');
+        // Choose gravity type based on accuracy
+        if (accuracy > 80) {
+          physicsObject.style.animation = 'projectile 4s cubic-bezier(0.25, 0.46, 0.45, 0.94) infinite';
+        } else if (accuracy > 60) {
+          physicsObject.style.animation = 'gravity 3s cubic-bezier(0.55, 0.06, 0.68, 0.19) infinite';
+        } else {
+          physicsObject.style.animation = 'gravity_vertical 2.5s cubic-bezier(0.55, 0.06, 0.68, 0.19) infinite';
         }
+      } else if (scenario === 'collision') {
+        physicsObject.classList.add('block');
+        physicsObject.style.animation = 'collision 2s ease-in-out infinite';
+      } else if (scenario === 'pendulum') {
+        physicsObject.classList.add('pendulum');
+        physicsObject.style.animation = 'pendulum 4s ease-in-out infinite';
+      } else if (scenario === 'fluid') {
+        physicsObject.classList.add('ball');
+        physicsObject.style.animation = 'physics 5s ease-in-out infinite';
+      } else if (scenario === 'occlusion') {
+        physicsObject.classList.add('ball');
+        physicsObject.style.animation = 'gravity_vertical 4s linear infinite';
+      }
 
       // Animate object based on scenario
       physicsObject.className = 'physics-object';
@@ -2907,8 +3029,8 @@ def train_vjepa_vla_system(vjepa_vla_controller, robot_data_loader, num_epochs=1
       const scenarios = {
         gravity: {
           name: 'Gravitational Physics',
-          understanding: 'V-JEPA learns object trajectories under gravity, predicting parabolic motion and impact points',
-          capabilities: ['Free fall prediction', 'Trajectory estimation', 'Impact timing']
+          understanding: 'V-JEPA learns realistic gravity effects: parabolic trajectories, acceleration, and bouncing with energy loss',
+          capabilities: ['Parabolic motion prediction', 'Impact timing', 'Bounce energy loss', 'Trajectory estimation']
         },
         collision: {
           name: 'Collision Dynamics', 
