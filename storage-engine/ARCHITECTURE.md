@@ -423,6 +423,32 @@ new manifest → index_job(content_hash, mime)
 - **Time travel:** a search can be scoped to a commit ("what did this folder contain before the agent ran?").
 - Not needed for the 2B MVP beyond optional text diffs; designed in now so it isn't bolted on later.
 
+### 10.1 Implementation (v0.4, `crates/ledger-index`)
+
+What was built, and where it departs from the sketch above:
+
+- **Store.** `index.db` (SQLite, WAL) in the store directory (`Repo::ledger_dir()`, so it follows an external store), separate from `meta.db`. Tables: `docs` (one row per manifest hash: status, encoding, embedder id), `passages` (byte range + first line), `fts` (contentless FTS5, Porter + unicode61, `contentless_delete=1`), `vec_bin` (sign bits), optional `vec_q8` (int8), and `commit_files` (file lists of the 8 most recently searched commits). **No path and no text is stored per content**: paths come from the commit's tree at query time, and snippets are re-read from the object store. Deleting `index.db` loses nothing.
+- **No separate job queue.** `ledger index` walks the trees of every retained commit (shared subtrees once), diffs the manifest set against `docs`, and processes only new contents, in parallel batches of ≤ 2,048 files / 64 MB, each committed in one transaction (interruptible, resumable; `--time-limit`). It opens the repository **without the lock** (`Repo::open_unlocked`), so it never delays a snapshot; it reads only immutable objects. `--index` on `snapshot`/`run` spawns it as a separate background process after the commit.
+- **Content** is read by manifest id from the store, verified, never from the working folder (no placeholder hydration). The current `.ledgerignore` is applied again at index and query time, so a file snapshotted before a rule was added is hidden too.
+- **Extraction** (`Extractor` trait): the text extractor sniffs the first 8 KiB (NUL bytes, control-character ratio, UTF-8 validity; UTF-16 BOM), skips media/archive/weights extensions and files > 4 MiB, and accepts mostly-UTF-8 files lossily. PDF, OCR, audio and keyframe extractors are future implementations of the same trait. Passages are ~1.5 KB, cut at line breaks, with ~190 B overlap.
+- **Embeddings** (`Embedder` trait): Model2Vec `minishlab/potion-retrieval-32M` (MIT; 63k-token WordPiece vocabulary × 512 dims, 129 MB of f32), a *static* model distilled from `bge-base-en-v1.5`: embedding is tokenization plus a mean of matrix rows, so it runs in pure Rust on CPU at index throughput, with no Python or ONNX. The WordPiece tokenizer is implemented in the crate and checked against the reference `tokenizers` output. Model files are pinned by revision and SHA-256, downloaded once with the system `curl` into `$LEDGER_MODEL_DIR` (default `~/.cache/ledger/models`, refused if inside the folder); queries read only the ~10 matrix rows they need. `potion-base-8M` (30 MB, 256 dims) is the smaller alternative. Changing the embedder re-embeds.
+- **Vectors.** Sign bits only by default (64 B per passage): a Hamming scan of the scope's passages keeps the 1,000 nearest, which are re-ranked by the float query against their sign vectors. `--int8-vectors` also stores int8 vectors (8× more space) for exact re-ranking. Brute force is fine at this scale (1.15 M passages scanned in ~170–250 ms); an ANN index is the next step beyond a few million passages.
+- **Ranking.** Keyword: FTS5 BM25 over the words of the query as quoted terms (user input is never FTS syntax), AND first, then OR without stopwords if AND found less than a page. Hybrid: reciprocal rank fusion (k = 60) of the top 200 of each, after dropping semantic candidates below half the best cosine; one result per content (best passage), listing other paths with identical content.
+- **GC.** `ledger gc` prunes index rows whose manifest is no longer reachable from a retained commit; search refuses commits outside the retained set.
+- **Encryption.** Not supported yet: indexing and search refuse on an encrypted repository (`check_not_encrypted`). The index holds terms and embeddings of content, so it must be encrypted with the repository (e.g. SQLCipher or page-level AEAD keyed from the repository key) and never synced in plaintext.
+
+**Real data (Linux v6.11 → v6.12, 4-core VM shared with other jobs, release build):**
+
+| | v6.11 (85,744 files, 1.4 GB) | + v6.12 (incremental) |
+|---|---|---|
+| Contents indexed | 85,188 text (34 too large, 13 binary/media/empty) | +12,606 new contents |
+| Passages | 904,266 | 1,153,517 total |
+| Index time | 125 s (≈ 11 MB/s, 680 files/s, embedding included) | 45 s |
+| No-op `ledger index` | 0.7 s | |
+| `index.db` | 973 MB with int8 vectors | 1.31 GB with int8; **630 MB** sign bits only (vs 1.4 GB of source text per version, 400 MB object store) |
+
+Query latency (whole `ledger search` process, 20 queries × 3, sign-bit vectors, load average ≈ 16 on 4 cores, so these are upper bounds): keyword p50 0.59–0.66 s / p95 1.2–1.3 s; semantic p50 0.8 s / p95 1.1 s; hybrid p50 0.95 s / p95 1.3 s. Typical breakdown: open repository and pack indexes ~0.25 s, scope (cached file list + docs) ~0.18 s, keyword 0.06–0.5 s (natural-language OR queries are the slow case), semantic scan 0.17–0.3 s, snippets ~1 ms. A search in a commit not searched recently adds a tree walk (~0.4 s).
+
 ---
 
 ## 11. Transfer and sync protocol (post-MVP)

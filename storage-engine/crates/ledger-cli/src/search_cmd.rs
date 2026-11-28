@@ -289,7 +289,7 @@ pub fn spawn_background_index(repo: &Repo) {
         Command::new(exe)
             .arg("-C")
             .arg(repo.root())
-            .args(["index", "--quiet"])
+            .arg("index")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)

@@ -241,7 +241,7 @@ fn scope(repo: &Repo, db: &IndexDb, o: &SearchOptions) -> Result<Scope> {
 }
 
 /// (passage id, doc id), best first.
-fn keyword(db: &IndexDb, sc: &Scope, q: &str, want: usize) -> Result<Vec<(i64, i64, f64)>> {
+fn keyword(db: &IndexDb, sc: &Scope, q: &str, want: usize, enough: usize) -> Result<Vec<(i64, i64, f64)>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for op in [" ", " OR "] {
@@ -263,8 +263,11 @@ fn keyword(db: &IndexDb, sc: &Scope, q: &str, want: usize) -> Result<Vec<(i64, i
                 }
             }
         }
-        if q.split_whitespace().nth(1).is_none() {
-            break; // single word: OR adds nothing
+        // A single word gains nothing from OR. If every word matched in
+        // enough passages for a page of results, skip OR too: on a large
+        // corpus an OR of common words ranks hundreds of thousands of rows.
+        if q.split_whitespace().nth(1).is_none() || out.len() >= enough {
+            break;
         }
     }
     Ok(out)
@@ -330,7 +333,7 @@ pub fn search(repo: &Repo, db: &IndexDb, emb: Option<&dyn Embedder>, query: &str
 
     let depth = DEPTH.max(o.limit * 5);
     let t = Instant::now();
-    let kw = if o.mode != Mode::Semantic { keyword(db, &sc, query, depth)? } else { vec![] };
+    let kw = if o.mode != Mode::Semantic { keyword(db, &sc, query, depth, o.limit)? } else { vec![] };
     rep.keyword_time = t.elapsed();
     let t = Instant::now();
     let mut sem = match (o.mode, emb) {
