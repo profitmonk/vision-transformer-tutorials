@@ -101,7 +101,7 @@ impl World {
         let files = self.of_kind(&st, |n| matches!(n, Node::File { .. }));
         let dirs: Vec<Vec<u8>> = self.dirs(&st).into_iter().filter(|d| !d.is_empty()).collect();
         let any: Vec<Vec<u8>> = st.keys().cloned().collect();
-        let _ = match rng.below(14) {
+        let _ = match rng.below(15) {
             0..=2 => match self.new_path(rng, &st) {
                 Some(k) => fs::write(self.abs(&k), self.content(rng)),
                 None => Ok(()),
@@ -193,8 +193,42 @@ impl World {
                     _ => Ok(()),
                 }
             }
+            14 => self.tensor_op(rng, &st),
             _ => Ok(()),
         };
+    }
+
+    /// Model-checkpoint activity, so restores exercise delta chains (§5.4):
+    /// new safetensors-like files, sparse "fine-tune" edits of an existing one
+    /// (delta against its previous version), and same-size siblings (delta
+    /// against a same-size base). Weights are random, so only a delta pays.
+    fn tensor_op(&self, rng: &mut Rng, st: &State) -> std::io::Result<()> {
+        const WEIGHT_BYTES: usize = 2_500_000; // one tensor chunk, past the 1 MiB delta minimum
+        let tensors: Vec<Vec<u8>> = st.keys().filter(|k| k.ends_with(b".safetensors")).cloned().collect();
+        let file_with = |header: &[u8], weights: &[u8]| {
+            let mut f = (header.len() as u64).to_le_bytes().to_vec();
+            f.extend_from_slice(header);
+            f.extend_from_slice(weights);
+            f
+        };
+        if tensors.is_empty() || rng.chance(25) {
+            let key = format!("w{}.safetensors", rng.below(3)).into_bytes();
+            return fs::write(self.abs(&key), file_with(b"{\"__metadata__\":{}}", &rng.bytes(WEIGHT_BYTES)));
+        }
+        let src = rng.pick(&tensors).clone();
+        let Ok(mut data) = fs::read(self.abs(&src)) else { return Ok(()) };
+        for _ in 0..1 + rng.below(3000) {
+            if !data.is_empty() {
+                let i = rng.below(data.len());
+                data[i] ^= 1 << rng.below(8);
+            }
+        }
+        if rng.chance(30) {
+            let key = format!("ft{}.safetensors", rng.below(3)).into_bytes();
+            fs::write(self.abs(&key), data)
+        } else {
+            fs::write(self.abs(&src), data)
+        }
     }
 }
 
@@ -235,8 +269,13 @@ fn expect_partial(cur: &State, target: &State, sel: &[Vec<u8>]) -> State {
     out
 }
 
+/// Delta chunks written across all seeds, so the suite can check that the
+/// tensor operations really exercise delta chains.
+static DELTA_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn snap(repo: &mut Repo, msg: &str) -> ObjectId {
     let s = repo.snapshot(&SnapshotOptions::new(msg, Author::human("model"))).unwrap();
+    DELTA_CHUNKS.fetch_add(s.stats.chunks_delta, std::sync::atomic::Ordering::Relaxed);
     assert!(s.skipped.is_empty(), "snapshot skipped paths: {:?}", s.skipped);
     repo.head().unwrap().unwrap()
 }
@@ -324,6 +363,9 @@ fn seeds(default: std::ops::Range<u64>) -> Vec<u64> {
 fn model_snapshot_restore_quick() {
     for seed in seeds(0..6) {
         run_seed(seed, 25);
+    }
+    if std::env::var("LEDGER_MODEL_SEED").is_err() {
+        assert!(DELTA_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > 0, "no seed exercised delta chunks");
     }
 }
 
