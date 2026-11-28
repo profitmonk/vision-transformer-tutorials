@@ -435,7 +435,9 @@ def env_record():
     fs = sh(["stat", "-f", "-c", "%T", DATA], check=False).strip() if os.path.isdir(DATA) else "?"
     return {
         "date": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "ledger_commit": git_head(ENGINE)[:12] + ("+dirty" if dirty else ""),
+        # Last commit that touched the engine sources (what results should be compared by).
+        "ledger_commit": git("log", "-1", "--format=%h", "--", "crates", cwd=ENGINE, check=False).strip() + ("+dirty" if dirty else ""),
+        "repo_head": git_head(ENGINE)[:12],
         "ledger_version": sh([LEDGER, "--version"], check=False).strip(),
         "cpus": os.cpu_count(),
         "cpu_model": cpu,
@@ -1410,7 +1412,9 @@ def headline(rec):
     elif s == "failure-sigkill":
         parts.append(f"kill-init runs: {len(g('kill_init') or [])}, kill-restore runs: {len(g('kill_restore') or [])}")
     elif s == "failure-enospc":
-        parts.append(f"leaked by failed snapshot: {fmt_bytes(g('ledger_bytes_leaked_by_failed_snapshot'))}")
+        so = g('snapshot_enospc') or {}
+        parts.append(f"snapshot on full disk: exit {so.get('rc')} ({'reported as unreadable file' if 'could not be read' in so.get('out', '') else 'error'}); "
+                     f"{fmt_bytes(g('ledger_bytes_leaked_by_failed_snapshot'))} of partial chunks left in .ledger (reused later)")
     elif s.startswith("models-"):
         parts.append(f"base {fmt_bytes(g('base_bytes'))} → disk ×{g('snapshot_base', 'ratio')} at {g('snapshot_base', 'MBps')} MB/s")
         parts.append(f"finetune side-by-side ×{g('snapshot_finetune', 'ratio_finetune')}, in-place ×{g('inplace_snapshot', 'ratio_finetune')}")
