@@ -31,6 +31,7 @@ use crate::id::{Kind, ObjectId};
 use crate::objects::{from_cbor, to_cbor};
 use anyhow::{anyhow, bail, Result};
 use ciborium::value::{Integer, Value};
+use std::io::Read;
 
 pub const MAGIC: &[u8; 4] = b"LGC2";
 pub const VERSION: u8 = 1;
@@ -40,6 +41,10 @@ pub const LARGE_FRAME_SIZE: u32 = 256 * 1024;
 
 /// Compression must save at least this share (in percent) or the chunk is stored raw.
 const MIN_SAVING_PERCENT: usize = 5;
+
+/// Lengths in a header are untrusted: decoders reserve at most this much up
+/// front and grow only as real data is produced.
+const MAX_UNTRUSTED_PREALLOC: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -165,12 +170,33 @@ fn apply(data: &[u8], stages: &[Stage], base: &[u8]) -> Result<Vec<u8>> {
     Ok(cur)
 }
 
+/// Decompress one zstd frame that must hold exactly `raw_len` bytes.
+///
+/// `raw_len` comes from an untrusted header, so it is not used to size the
+/// output up front: memory grows only with bytes actually produced, and
+/// decoding stops one byte past the expected length.
+fn zstd_decompress(data: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    if let Ok(Some(n)) = zstd::zstd_safe::get_frame_content_size(data) {
+        if n != raw_len as u64 {
+            bail!("zstd frame holds {n} bytes, expected {raw_len}");
+        }
+    }
+    let mut out = Vec::with_capacity(raw_len.min(MAX_UNTRUSTED_PREALLOC));
+    zstd::stream::read::Decoder::with_buffer(data)?.take(raw_len as u64 + 1).read_to_end(&mut out)?;
+    Ok(out)
+}
+
 fn unapply(data: &[u8], stages: &[Stage], raw_len: usize, base: &[u8]) -> Result<Vec<u8>> {
+    // Without a decompressor in the pipeline, the stored bytes are the
+    // plaintext length: reject a mismatch before any work.
+    if !stages.iter().any(|s| matches!(s, Stage::Zstd(_))) && data.len() != raw_len {
+        bail!("frame stores {} bytes, expected {raw_len}", data.len());
+    }
     let mut cur = data.to_vec();
     for s in stages.iter().rev() {
         cur = match s {
             Stage::ByteGroup(n) => byte_ungroup(&cur, *n as usize),
-            Stage::Zstd(_) => zstd::bulk::decompress(&cur, raw_len)?,
+            Stage::Zstd(_) => zstd_decompress(&cur, raw_len)?,
             Stage::Xor(_) => {
                 xor_with(&mut cur, base);
                 cur
@@ -287,6 +313,9 @@ fn parse_prefix(b: &[u8], p: &mut usize) -> Result<(u32, u64, Vec<Stage>)> {
     take(b, p, 2)?;
     let frame_size = u32::from_le_bytes(take(b, p, 4)?.try_into()?);
     let raw_len = u64::from_le_bytes(take(b, p, 8)?.try_into()?);
+    if raw_len > MAX_RAW_LEN {
+        bail!("chunk claims {raw_len} bytes, over the {MAX_RAW_LEN}-byte limit");
+    }
     let pipe_len = u16::from_le_bytes(take(b, p, 2)?.try_into()?) as usize;
     let stages = decode_pipeline(take(b, p, pipe_len)?)?;
     Ok((frame_size, raw_len, stages))
@@ -308,6 +337,12 @@ pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
     let mut p = 0;
     let (frame_size, raw_len, stages) = parse_prefix(b, &mut p)?;
     let count = u32::from_le_bytes(take(b, &mut p, 4)?.try_into()?) as usize;
+    if count > (b.len() - p) / 12 {
+        bail!("truncated chunk: frame table of {count} entries does not fit");
+    }
+    if frame_size == 0 && raw_len > 0 {
+        bail!("frame size is 0");
+    }
     let mut frames = Vec::with_capacity(count);
     for _ in 0..count {
         let off = u64::from_le_bytes(take(b, &mut p, 8)?.try_into()?);
@@ -320,6 +355,12 @@ pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
     }
     Ok(ChunkHeader { frame_size, raw_len, stages, frames, data_offset: p })
 }
+
+/// Largest plaintext any stored object may claim (specs/formats.md §3).
+/// Real chunks are at most 16 MiB and structured objects tens of MB; the
+/// limit keeps hostile length claims far from integer-overflow territory in
+/// every reader (frame arithmetic, Bao tree shapes).
+pub const MAX_RAW_LEN: u64 = 1 << 32;
 
 /// Length of the header and frame table, given at least the first
 /// `22 + pipe_len + 4` bytes of a stored chunk. Lets a reader fetch just the
@@ -354,17 +395,18 @@ impl ChunkHeader {
     /// `base` is the base chunk's whole plaintext (empty for non-delta chunks).
     fn decode_frame(&self, b: &[u8], i: usize, base: &[u8]) -> Result<Vec<u8>> {
         let (off, len) = self.frames[i];
-        let start = self.data_offset + off as usize;
-        let end = start + len as usize;
-        if end > b.len() {
+        let start = (self.data_offset as u64).checked_add(off);
+        let end = start.and_then(|s| s.checked_add(len as u64)).filter(|&e| e <= b.len() as u64);
+        let (Some(start), Some(end)) = (start, end) else {
             bail!("frame {i} extends past end of chunk");
-        }
+        };
         let raw = self.frame_raw_len(i);
-        unapply(&b[start..end], &self.stages, raw, base_slice(base, i * self.frame_size as usize, raw))
+        unapply(&b[start as usize..end as usize], &self.stages, raw, base_slice(base, i * self.frame_size as usize, raw))
     }
 
     fn decode_all(&self, b: &[u8], base: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(self.raw_len as usize);
+        // raw_len is an untrusted claim: don't preallocate from it unbounded.
+        let mut out = Vec::with_capacity((self.raw_len as usize).min(MAX_UNTRUSTED_PREALLOC));
         for i in 0..self.frames.len() {
             out.extend(self.decode_frame(b, i, base)?);
         }

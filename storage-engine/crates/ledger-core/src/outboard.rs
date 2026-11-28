@@ -120,7 +120,11 @@ pub fn parse_header(b: &[u8]) -> Result<u64> {
     if b[5] != GROUP_LOG || b[6..8] != [0, 0] {
         bail!("outboard group size 2^{} KiB not supported", b[5]);
     }
-    Ok(u64::from_le_bytes(b[8..16].try_into()?))
+    let raw_len = u64::from_le_bytes(b[8..16].try_into()?);
+    if raw_len > crate::frame::MAX_RAW_LEN {
+        bail!("outboard claims a {raw_len}-byte chunk, over the limit");
+    }
+    Ok(raw_len)
 }
 
 /// Round `[start, end)` out to group boundaries (clamped to `raw_len`).
@@ -149,7 +153,11 @@ pub fn needed_nodes(raw_len: u64, start: u64, end: u64) -> Vec<usize> {
         }
     }
     let mut out = Vec::new();
-    walk(0, raw_len, 0, (start, end), &mut out);
+    // Over-long claims come only from corrupt headers; with no nodes the
+    // verification fails instead of overflowing the tree arithmetic.
+    if raw_len <= crate::frame::MAX_RAW_LEN {
+        walk(0, raw_len, 0, (start, end), &mut out);
+    }
     out
 }
 
@@ -162,6 +170,9 @@ pub fn needed_nodes(raw_len: u64, start: u64, end: u64) -> Vec<usize> {
 pub fn verify_range(root: &[u8; 32], raw_len: u64, nodes: &BTreeMap<usize, [u8; NODE_LEN]>, start: u64, data: &[u8]) -> Result<()> {
     if data.is_empty() {
         return Ok(());
+    }
+    if raw_len > crate::frame::MAX_RAW_LEN {
+        bail!("chunk length {raw_len} over the limit");
     }
     let range = (start, start + data.len() as u64);
     if group_range(raw_len, range.0, range.1) != range {

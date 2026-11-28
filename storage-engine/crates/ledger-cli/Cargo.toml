@@ -13,7 +13,10 @@ anyhow.workspace = true
 clap.workspace = true
 notify.workspace = true
 humantime.workspace = true
+libc.workspace = true
+signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 ledger-core = { path = "../ledger-core" }
 
 [dev-dependencies]
 tempfile.workspace = true
+blake3.workspace = true

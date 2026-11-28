@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,18 +81,34 @@ pub struct Snapshot {
     /// Paths that could not be read, with the reason. Their previous version
     /// (if any) is carried forward; they are never recorded as deleted.
     pub skipped: Vec<(PathBuf, String)>,
+    /// FIFOs, sockets and devices: deliberately not recorded. Unlike
+    /// `skipped`, these are not failures and don't make a restore unsafe.
+    pub ignored: Vec<PathBuf>,
 }
 
 fn now_ns() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
 
+/// Timestamps outside the i64-nanosecond range (before 1677, after 2262) are
+/// clamped: v1 trees cannot represent them, and wrapping would be worse.
 fn mtime_ns(md: &fs::Metadata) -> i64 {
-    md.mtime() * 1_000_000_000 + md.mtime_nsec()
+    md.mtime().saturating_mul(1_000_000_000).saturating_add(md.mtime_nsec())
 }
 
 fn ctime_ns(md: &fs::Metadata) -> i64 {
-    md.ctime() * 1_000_000_000 + md.ctime_nsec()
+    md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec())
+}
+
+/// Open a path the walk saw as a regular file. It may have been replaced
+/// since: never follow a symlink (it could point at /dev/zero or outside the
+/// folder) and never block opening a FIFO.
+fn open_regular(p: &Path) -> Result<fs::File> {
+    let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?;
+    if !f.metadata()?.is_file() {
+        bail!("no longer a regular file");
+    }
+    Ok(f)
 }
 
 fn mode_bits(md: &fs::Metadata) -> u32 {
@@ -204,7 +220,10 @@ fn chunk_file(
         }
     } else {
         let (min, avg, max) = profile.sizes();
-        let reader = BufReader::with_capacity(1 << 20, file);
+        // Read only the bytes present at open: a file growing faster than we
+        // read must not keep the snapshot reading forever. Growth is caught by
+        // the caller's before/after stat comparison.
+        let reader = BufReader::with_capacity(1 << 20, file.take(size));
         for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
             let c = c.map_err(|e| anyhow!("reading: {e}"))?;
             out.add(store.put_chunk(&c.data, &stages, profile.frame_size())?, c.length as u64, false);
@@ -260,7 +279,7 @@ fn process_file(
     }
     let abs = root.join(rel);
     for _attempt in 0..2 {
-        let f = fs::File::open(&abs)?;
+        let f = open_regular(&abs)?;
         let before = f.metadata()?;
         let (mid, c) = chunk_file(store, rel, f, before.len(), base)?;
         let after = fs::symlink_metadata(&abs)?;
@@ -525,8 +544,12 @@ impl Repo {
         let t0 = Instant::now();
         let scan_start = now_ns();
         let cache = self.meta.load_scan_cache()?;
+        // If the head commit itself is unreadable (e.g. its pack was damaged),
+        // still snapshot: the folder is the best copy left, and objects lost
+        // with the pack are stored again. Only carry-forward of unreadable
+        // paths is unavailable then.
         let prev_tree = match self.head()? {
-            Some(c) => Some(self.read_commit(&c)?.tree_id()),
+            Some(c) => self.read_commit(&c).ok().map(|c| c.tree_id()),
             None => None,
         };
 
@@ -535,6 +558,8 @@ impl Repo {
         let mut dirs: Vec<(PathBuf, fs::Metadata)> = Vec::new();
         let mut links: Vec<(PathBuf, fs::Metadata)> = Vec::new();
         let mut skipped: Vec<(PathBuf, String)> = Vec::new();
+        let mut ignored: Vec<PathBuf> = Vec::new();
+        let mut unstatable: Vec<(PathBuf, String)> = Vec::new();
         let mut failed_dirs: HashSet<PathBuf> = HashSet::new();
         let root = self.root.clone();
         let walker = walkdir::WalkDir::new(&root)
@@ -560,7 +585,9 @@ impl Repo {
             let md = match e.metadata() {
                 Ok(m) => m,
                 Err(err) => {
-                    skipped.push((rel, err.to_string()));
+                    // E.g. inside a directory that can be listed but not
+                    // entered: the entry exists, so it must not read as deleted.
+                    unstatable.push((rel, err.to_string()));
                     continue;
                 }
             };
@@ -572,7 +599,7 @@ impl Repo {
             } else if ft.is_symlink() {
                 links.push((rel, md));
             } else {
-                skipped.push((rel, "unsupported file type (socket, FIFO or device); not recorded".into()));
+                ignored.push(rel);
             }
         }
         if failed_dirs.contains(Path::new("")) {
@@ -647,6 +674,13 @@ impl Repo {
                 }
             }
         }
+        for (rel, mut reason) in unstatable {
+            if let Some(prev) = carry_forward(self, &rel)? {
+                reason.push_str("; previous version kept");
+                children.entry(parent_of(&rel)).or_default().push(prev);
+            }
+            skipped.push((rel, reason));
+        }
         for (rel, md) in &links {
             match fs::read_link(root.join(rel)) {
                 Ok(target) => {
@@ -697,15 +731,12 @@ impl Repo {
         let seen: HashSet<&[u8]> = files.iter().map(|(r, _)| r.as_os_str().as_bytes()).collect();
         let removed: Vec<Vec<u8>> = cache.keys().filter(|k| !seen.contains(k.as_slice())).cloned().collect();
         let parent = self.head()?;
-        let unchanged = match parent {
-            Some(p) => !opts.allow_empty && self.read_commit(&p)?.tree_id() == tree,
-            None => false,
-        };
+        let unchanged = parent.is_some() && !opts.allow_empty && prev_tree == Some(tree);
         if !opts.commit || unchanged {
             self.store.sync()?;
             self.meta.update_scan_cache(&upserts, &removed)?;
             stats.elapsed = t0.elapsed();
-            return Ok(Snapshot { tree, commit: None, stats, skipped });
+            return Ok(Snapshot { tree, commit: None, stats, skipped, ignored });
         }
 
         // 5. Commit, sync, then move the ref atomically.
@@ -736,7 +767,7 @@ impl Repo {
             ),
         )?;
         stats.elapsed = t0.elapsed();
-        Ok(Snapshot { tree, commit: Some(cid), stats, skipped })
+        Ok(Snapshot { tree, commit: Some(cid), stats, skipped, ignored })
     }
 }
 

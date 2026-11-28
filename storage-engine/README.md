@@ -32,7 +32,7 @@ Housekeeping:
 ledger gc                           # delete unreferenced data, keep all history
 ledger gc --keep-days 30            # also prune snapshots older than 30 days
 ledger gc --keep-days 30 --dry-run  # show what would go
-ledger end 3                        # close a session left running (e.g. after Ctrl-C)
+ledger end 3                        # close a session left running (e.g. if ledger was killed)
 ```
 
 Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`. Run `ledger --help` for the full list.
@@ -175,11 +175,23 @@ What this confirms:
   - each call re-reads the chunk header and outboard nodes; there is no header or node cache yet;
   - outboards are one small file per chunk (4–64 KiB), not packed.
 - **GC leaves some garbage** inside packs that are still more than half live (by design). Repeated GCs reclaim it as packs thin out.
-- **Ctrl-C during `ledger run`** stops ledger along with the agent and leaves the session "running". `ledger end <id>` closes it. Signal forwarding is planned.
+- **Signals during `ledger run`:** Ctrl-C, `kill` (SIGTERM) and terminal hangup now reach the agent, and ledger still takes the end snapshot and shows the review. Signals from the terminal already reach the agent through its process group, so ledger doesn't forward them again (agents treat a second Ctrl-C as "quit now"); signals sent to ledger alone are forwarded. If ledger itself is killed with SIGKILL, the session stays "running" and `ledger end <id>` closes it.
+- **Damaged packs:**
+  - `verify` fails if any pack is damaged, but still checks every snapshot and says whether they are intact without it. A pack torn by a crash before it was synced holds nothing a snapshot refers to.
+  - Damaged packs are never deleted automatically; remove the file once `verify` says the snapshots are intact.
+  - If the damaged pack held the latest commit, `log` and `HEAD~N` can't walk past it, because history is a chain of commits. New snapshots still work and store the lost content again. Older snapshots can still be restored or `cat` by full id (ids are in `ledger events`). `gc` refuses to run until then. Recovering the chain from the event log is not implemented.
+- **What a snapshot records, and what it doesn't:**
+  - **Hard links** are not preserved: each name is stored as its own file, and restore writes separate files. No content is lost, and restoring one name never writes through to another.
+  - **Sparse files** restore with their holes written out as zeros.
+  - **FIFOs, sockets and devices** are not recorded, and restore leaves them alone.
+  - **Not recorded:** ownership, xattrs/ACLs and directory mtimes. File mtimes outside 1677–2262 are clamped, because v1 stores i64 nanoseconds.
+  - **Nested `.ledger`:** a `.ledger` in a subfolder (a nested repository) is protected as ordinary data, so deleting that subfolder can be undone with its history. Only the top-level `.ledger` is excluded. Restoring over a nested repository while another ledger process is using it is not coordinated with that repository's lock.
+  - **Consistency while files change:** a file overwritten in place without changing its size or timestamp tick while it is being read can be recorded with mixed content, since there is no filesystem snapshot. It stays outside the scan cache and is re-read by the next snapshot. Files that are appended to, replaced or deleted during a snapshot are retried, or keep their previous version.
+- **Restore and symlinks:** restore replaces a symlinked parent with the recorded directory before writing into it, for partial restores too. But if a parent is swapped for a symlink *during* a restore, after its safety checkpoint, restore doesn't re-check it.
 - **Racy-timestamp safety:** files written less than 2 s before a snapshot are re-read on the next snapshot instead of trusted to the cache. That's correct, but it shows up as extra rehashing right after bulk writes.
 - **Platforms:**
   - Linux has been tested; macOS should build, but hasn't been run. The Mac app and the FSEvents watcher need a Mac.
-  - The unreadable-file test is skipped when running as root, because root ignores permissions. This VM runs as root.
+  - Root ignores permissions, so the permission-denied tests drop to `nobody` with `setpriv` (`crates/ledger-cli/tests/process_safety.rs`). The older in-process unreadable-file test is still skipped as root.
 - **Attribution:** changes are attributed by session boundary. Anything that changes the folder during `ledger run` is attributed to that session, including your own edits.
 
 ## Layout
@@ -193,4 +205,12 @@ crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 71 tests: unit, end-to-end, delta compression, range reads and pinned format vectors.
+Tests: `cargo test` runs 105 tests in about 45 s: unit, end-to-end, delta compression, range reads, pinned format vectors, plus adversarial suites:
+
+- `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
+- `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;
+- `filesystem_edges.rs` and `edge_cases.rs`: awkward names, depth, hard links, sparse files, races, special files;
+- `process_safety.rs`: signals, concurrent processes, SIGKILL mid-snapshot, torn packs, unprivileged runs;
+- `cli_paths.rs`: how CLI paths resolve.
+
+The heavier variants are `#[ignore]`d: `cargo test -- --ignored` runs 200 model seeds and a 200k-entry directory.

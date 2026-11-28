@@ -90,7 +90,7 @@ Chunks **and** structured objects are stored in this frame. Structured objects u
 | 5 | 1 | flags: bit0 encrypted (must be 0 in v1), bit1 reserved for "has Bao outboard" (v1 writers leave it 0; see §9), other bits 0 |
 | 6 | 2 | reserved = 0 |
 | 8 | 4 | `frame_size`: plaintext bytes per frame |
-| 12 | 8 | `raw_len`: total plaintext bytes |
+| 12 | 8 | `raw_len`: total plaintext bytes. Readers must reject values over 2³² (4 GiB); no writer produces objects near that size |
 | 20 | 2 | `pipe_len` |
 | 22 | `pipe_len` | pipeline: CBOR array of `[name: text, param: int]` (`param` is bytes(32) for `"xor"`, §3.1) |
 | … | 4 | `frame_count` = ceil(`raw_len` / `frame_size`), or 0 if `raw_len` = 0 |

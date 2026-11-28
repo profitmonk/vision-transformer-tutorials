@@ -7,7 +7,13 @@ use ledger_core::restore::{restore, RestoreOptions};
 use ledger_core::gc::{gc, GcOptions};
 use ledger_core::{session, verify};
 use notify::{RecursiveMode, Watcher};
-use std::path::{Path, PathBuf};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::exfiltrator::WithOrigin;
+use signal_hook::iterator::SignalsInfo;
+use signal_hook::low_level::siginfo::Cause;
+use signal_hook::low_level::signal_name;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -82,7 +88,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
-    /// Close a session left running (e.g. after Ctrl-C) by taking its end snapshot.
+    /// Close a session left running (e.g. if ledger was killed) by taking its end snapshot.
     End { id: u64 },
     /// List agent sessions.
     Sessions,
@@ -208,6 +214,34 @@ fn count_files(repo: &Repo, tree: &ledger_core::ObjectId) -> Result<u64> {
     Ok(n)
 }
 
+/// Turn paths as the user typed them (relative to `dir`, `./x`, absolute)
+/// into paths relative to the repository root. A path naming the root itself
+/// selects everything, which callers represent as an empty list.
+fn repo_paths(repo: &Repo, dir: &Path, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let base = dir.canonicalize().with_context(|| format!("{} does not exist", dir.display()))?;
+    let mut out = Vec::new();
+    for p in paths {
+        let mut abs = PathBuf::new();
+        for c in base.join(&p).components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    abs.pop();
+                }
+                c => abs.push(c),
+            }
+        }
+        let rel = abs
+            .strip_prefix(repo.root())
+            .with_context(|| format!("{} is outside the repository {}", p.display(), repo.root().display()))?;
+        if rel.as_os_str().is_empty() {
+            return Ok(vec![]);
+        }
+        out.push(rel.to_path_buf());
+    }
+    Ok(out)
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     let dir = cli.dir;
     if let Cmd::Init { path } = &cli.cmd {
@@ -292,6 +326,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Restore { commit, paths } => {
             let target = repo.resolve(&commit)?;
+            let paths = repo_paths(&repo, &dir, paths)?;
             let out = restore(&mut repo, &RestoreOptions { target, paths, message: None, session: None })?;
             if out.applied == 0 {
                 println!("Already matches {}.", target.short());
@@ -309,6 +344,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Cat { commit, path, offset, length } => {
             let c = repo.read_commit(&repo.resolve(&commit)?)?;
+            let path = repo_paths(&repo, &dir, vec![path])?.pop().context("not a file path")?;
             let e = repo.lookup(&c.tree_id(), &path)?.with_context(|| format!("{} not in snapshot", path.display()))?;
             match (e.kind, e.object_id()) {
                 (EntryKind::File, Some(m)) if offset.is_none() && length.is_none() => {
@@ -351,6 +387,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("Session {id} accepted.");
         }
         Cmd::Undo { id, paths, force } => {
+            let paths = repo_paths(&repo, &dir, paths)?;
             let out = session::undo(&mut repo, id, paths, force)?;
             if out.applied == 0 {
                 println!("Nothing to undo.");
@@ -458,17 +495,39 @@ fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoin
     };
     let poll = checkpoints && watcher.is_none();
 
-    let mut child = std::process::Command::new(&command[0])
-        .args(&command[1..])
-        .current_dir(dir)
-        .spawn()
-        .with_context(|| format!("starting {}", command[0]))?;
+    // Ctrl-C, `kill` and a terminal hangup must not kill ledger along with
+    // the command: the session would be left "running" with no end snapshot.
+    // Caught signals (unlike ignored ones) are reset on exec, so the command
+    // keeps its default signal behaviour.
+    let mut signals = SignalsInfo::<WithOrigin>::new([SIGINT, SIGTERM, SIGHUP]).context("installing signal handlers")?;
+    let mut child = match std::process::Command::new(&command[0]).args(&command[1..]).current_dir(dir).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            // Don't leave a session "running" for a command that never ran.
+            session::finish(&mut Repo::open(dir)?, id, &agent)?;
+            return Err(e).with_context(|| format!("starting {} (session {id} closed)", command[0]));
+        }
+    };
     let quiet = Duration::from_secs(quiet_secs);
     let max_wait = Duration::from_secs(10);
     let (mut dirty_since, mut last_event, mut last_poll) = (None::<Instant>, Instant::now(), Instant::now());
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break st;
+        }
+        for sig in signals.pending() {
+            // A signal from the terminal (Ctrl-C, hangup) already reached the
+            // command through its process group; forwarding it would deliver
+            // it twice, and agents treat a second Ctrl-C as "quit now".
+            // Signals sent to ledger alone (`kill <pid>`) are passed on.
+            if sig.cause != Cause::Kernel {
+                // SAFETY: kill(2) has no memory-safety preconditions. The child
+                // has not been reaped (try_wait just returned None), so its pid
+                // cannot have been reused.
+                unsafe { libc::kill(child.id() as libc::pid_t, sig.signal) };
+            }
+            let name = signal_name(sig.signal).unwrap_or("signal");
+            eprintln!("ledger: {name}: waiting for {} to exit, then ending session {id}", command[0]);
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(()) => {
@@ -508,7 +567,9 @@ fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoin
     if !fin.changes.is_empty() {
         println!("\nKeep:  ledger accept {id}\nUndo:  ledger undo {id}    (or: ledger undo {id} <paths>…)");
     }
-    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::from(status.code().unwrap_or(1).clamp(1, 255) as u8) })
+    // Like a shell: a command killed by a signal exits with 128 + signal.
+    let code = status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1);
+    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::from(code.clamp(1, 255) as u8) })
 }
 
 fn main() -> ExitCode {

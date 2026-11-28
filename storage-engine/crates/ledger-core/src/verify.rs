@@ -43,10 +43,25 @@ pub(crate) fn retained_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
 }
 
 /// Walk every retained object, verify its hash, and check the event log.
+///
+/// A damaged pack always fails verification, but the walk still runs so the
+/// error says whether any snapshot actually lost data: a pack torn by a crash
+/// before it was synced holds nothing a snapshot refers to.
 pub fn verify(repo: &Repo) -> Result<VerifyReport> {
-    if let Some(e) = repo.store.load_errors().first() {
-        bail!("damaged pack: {e}");
+    let walk = verify_objects(repo);
+    let damaged = repo.store.load_errors();
+    let Some(first) = damaged.first() else { return walk };
+    match walk {
+        Ok(r) => bail!(
+            "damaged pack: {first} ({} damaged pack(s)); all {} retained snapshots are intact without them",
+            damaged.len(),
+            r.commits
+        ),
+        Err(e) => Err(e.context(format!("damaged pack: {first} ({} damaged pack(s))", damaged.len()))),
     }
+}
+
+fn verify_objects(repo: &Repo) -> Result<VerifyReport> {
     let mut r = VerifyReport { events: repo.meta.verify_events()?, packs: repo.store.packs().len(), ..Default::default() };
     let mut seen: HashSet<ObjectId> = HashSet::new();
     for cid in retained_commits(repo)? {
