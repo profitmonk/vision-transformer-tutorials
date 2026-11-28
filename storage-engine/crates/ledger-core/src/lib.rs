@@ -16,6 +16,7 @@ pub mod objects;
 pub mod outboard;
 pub mod platform;
 pub mod remote;
+pub mod remote_keys;
 pub mod repo;
 pub mod restore;
 pub mod session;

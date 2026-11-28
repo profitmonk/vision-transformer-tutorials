@@ -99,3 +99,82 @@ fn refuses_cloud_synced_folders_unless_overridden() {
     ok(&plain, &home, &["push", "gdrive"]);
     ok(&plain, &home, &["fetch", "gdrive"]);
 }
+
+fn ledger_pass(dir: &Path, home: &Path, pass: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ledger"))
+        .env("HOME", home)
+        .env("LEDGER_PASSPHRASE", pass)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Encryption and sync together (added when the two features merged): a
+/// second machine joins an encrypted repository through its remote with the
+/// passphrase; the remote holds no plaintext; repositories with a different
+/// key, or unencrypted ones, can't push to it or fetch from it.
+#[test]
+fn encrypted_repositories_sync_by_joining() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let (a, b, c, d) = (t.path().join("a"), t.path().join("b"), t.path().join("c"), t.path().join("d"));
+    for x in [&home, &a, &b, &c, &d] {
+        fs::create_dir_all(x).unwrap();
+    }
+    fs::write(a.join("plan.txt"), "launch the falcon programme on tuesday").unwrap();
+    fs::write(a.join("video.mp4"), vec![9u8; 3 << 20]).unwrap();
+    let bucket = t.path().join("bucket");
+    let url = format!("file://{}", bucket.display());
+    let pass = "pass phrase for both machines";
+    let run = |dir: &Path, p: &str, args: &[&str]| ledger_pass(dir, &home, p, args);
+    let must = |o: Output, what: &str| {
+        assert!(o.status.success(), "{what}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+
+    must(run(&a, pass, &["init", "--encrypt"]), "init A");
+    must(run(&a, pass, &["remote", "add", "origin", &url]), "remote add");
+    must(run(&a, pass, &["push"]), "push A");
+
+    // The remote holds only sealed objects plus the wrapped key file.
+    for e in walkdir::WalkDir::new(&bucket).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+        let bytes = fs::read(e.path()).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"falcon "), "{} leaks content", e.path().display());
+        assert!(!bytes.windows(8).any(|w| w == b"plan.txt"), "{} leaks a name", e.path().display());
+    }
+
+    // B joins with the passphrase and checks out exactly A's files.
+    let out = must(run(&b, pass, &["init", "--join", &url]), "join B");
+    assert!(out.contains("Joined") && out.contains("(encrypted)") && out.contains("Verified"), "{out}");
+    assert_eq!(fs::read_to_string(b.join("plan.txt")).unwrap(), "launch the falcon programme on tuesday");
+
+    // B pushes a change; A fetches and sees it.
+    fs::write(b.join("plan.txt"), "postponed to friday").unwrap();
+    must(run(&b, pass, &["snapshot", "-m", "from b"]), "snapshot B");
+    must(run(&b, pass, &["push"]), "push B");
+    must(run(&a, pass, &["pull"]), "pull A");
+    must(run(&a, pass, &["fast-forward"]), "fast-forward A");
+    assert_eq!(fs::read_to_string(a.join("plan.txt")).unwrap(), "postponed to friday");
+
+    // A wrong passphrase can't join, and leaves nothing behind: a retry with
+    // the right one works.
+    assert!(!run(&c, "wrong", &["init", "--join", &url]).status.success());
+    assert!(!c.join(".ledger").exists(), "a failed join must not leave a store behind");
+    must(run(&c, pass, &["init", "--join", &url]), "join C after a wrong passphrase");
+
+    // A different encrypted repository, or an unencrypted one, is refused.
+    let e = t.path().join("e");
+    fs::create_dir_all(&e).unwrap();
+    must(run(&e, "another key", &["init", "--encrypt"]), "init E");
+    must(run(&e, "another key", &["remote", "add", "origin", &url]), "remote add E");
+    let err = String::from_utf8_lossy(&run(&e, "another key", &["push"]).stderr).into_owned();
+    assert!(err.contains("different key"), "{err}");
+    let err = String::from_utf8_lossy(&run(&e, "another key", &["fetch"]).stderr).into_owned();
+    assert!(err.contains("different key"), "{err}");
+    must(run(&d, "", &["init"]), "init D");
+    must(run(&d, "", &["remote", "add", "origin", &url]), "remote add D");
+    let err = String::from_utf8_lossy(&run(&d, "", &["push"]).stderr).into_owned();
+    assert!(err.contains("encrypted repository") && err.contains("unencrypted"), "{err}");
+}

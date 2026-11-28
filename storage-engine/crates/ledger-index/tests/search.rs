@@ -91,7 +91,7 @@ fn index_lives_in_an_external_store() {
     let d = tempfile::tempdir().unwrap();
     let (folder, store, data) = (d.path().join("f"), d.path().join("store"), d.path().join("data"));
     write(&folder, "a.txt", "external store armadillo\n");
-    let opts = InitOptions { placement: StorePlacement::External(Some(store.clone())), data_dir: Some(data), sync: Some(None), encryption: None };
+    let opts = InitOptions { placement: StorePlacement::External(Some(store.clone())), data_dir: Some(data), sync: Some(None), encryption: None, join_keys: None };
     let (mut repo, _) = Repo::init_with(&folder, &opts).unwrap();
     snap(&mut repo);
     let mut db = open_db(&repo);

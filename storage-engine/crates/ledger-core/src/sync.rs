@@ -380,6 +380,16 @@ pub struct PushReport {
 /// Remote has `id`? Small objects are always packed, so their presence is
 /// answered by the remote's pack indexes (read once at open); large ones
 /// need a HEAD.
+/// The remote's objects as a store, decoding with this repository's keys
+/// (an encrypted remote holds sealed, keyed objects: §12.9).
+fn remote_store(repo: &Repo, remote: &Remote) -> Result<ObjectStore> {
+    let store = ObjectStore::new(Box::new(SharedBackend(remote.objects.clone()))).context("reading the remote's pack indexes")?;
+    Ok(match repo.store.keys() {
+        Some(k) => store.with_keys(k.clone()),
+        None => store,
+    })
+}
+
 fn remote_has(rstore: &ObjectStore, local: &ObjectStore, id: &ObjectId) -> Result<bool> {
     if rstore.pack_location(id).is_some() {
         return Ok(true);
@@ -398,6 +408,7 @@ pub fn push(repo: &mut Repo, name: &str, remote: &Remote, opts: &SyncOptions) ->
     repo.store.sync()?;
     let policy = &opts.retry;
     remote.check_marker(true).context("initialising the remote")?;
+    crate::remote_keys::check_compatible(repo, remote, true)?;
     let before = policy.run(|| remote.refs.read(REMOTE_BRANCH)).context("reading the remote ref")?;
     let mut report = PushReport {
         remote_before: before.as_ref().map(|r| r.commit),
@@ -438,7 +449,7 @@ pub fn push(repo: &mut Repo, name: &str, remote: &Remote, opts: &SyncOptions) ->
     }
 
     let local = &repo.store;
-    let rstore = ObjectStore::new(Box::new(SharedBackend(remote.objects.clone()))).context("reading the remote's pack indexes")?;
+    let rstore = remote_store(repo, remote)?;
     for e in rstore.load_errors() {
         eprintln!("ledger: warning: remote pack unreadable (its objects will be re-sent): {e}");
     }
@@ -817,6 +828,7 @@ pub fn fetch(repo: &mut Repo, name: &str, remote: &Remote, opts: &SyncOptions) -
         report.elapsed = t0.elapsed();
         return Ok(report); // an empty remote
     }
+    crate::remote_keys::check_compatible(repo, remote, false)?;
     let Some(RemoteRef { commit: tip, .. }) = policy.run(|| remote.refs.read(REMOTE_BRANCH)).context("reading the remote ref")? else {
         report.up_to_date = true;
         report.elapsed = t0.elapsed();
@@ -834,7 +846,7 @@ pub fn fetch(repo: &mut Repo, name: &str, remote: &Remote, opts: &SyncOptions) -
         report.elapsed = t0.elapsed();
         return Ok(report);
     }
-    let rstore = ObjectStore::new(Box::new(SharedBackend(remote.objects.clone()))).context("reading the remote's pack indexes")?;
+    let rstore = remote_store(repo, remote)?;
     for e in rstore.load_errors() {
         eprintln!("ledger: warning: remote pack unreadable: {e}");
     }

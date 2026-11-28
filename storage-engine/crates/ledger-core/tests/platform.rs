@@ -123,7 +123,7 @@ fn store_inside_a_synced_folder_is_refused_on_another_machine() {
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("a"), b"a").unwrap();
     let (mac_a, mac_b) = (t.path().join("mac-a"), t.path().join("mac-b"));
-    let opts = InitOptions { placement: StorePlacement::Inside, data_dir: Some(mac_a.clone()), sync: icloud(&root), encryption: None };
+    let opts = InitOptions { placement: StorePlacement::Inside, data_dir: Some(mac_a.clone()), sync: icloud(&root), encryption: None, join_keys: None };
     let (repo, report) = Repo::init_with(&root, &opts).unwrap();
     assert!(!report.external && !report.warnings.is_empty());
     assert_eq!(repo.ledger_dir(), root.join(".ledger"));
@@ -160,7 +160,7 @@ fn bad_external_store_locations_are_refused() {
     let t = tempfile::tempdir().unwrap();
     let (root, data) = (t.path().join("f"), t.path().join("data"));
     fs::create_dir_all(&root).unwrap();
-    let ext = |d: PathBuf| InitOptions { placement: StorePlacement::External(Some(d)), data_dir: Some(data.clone()), sync: Some(None), encryption: None };
+    let ext = |d: PathBuf| InitOptions { placement: StorePlacement::External(Some(d)), data_dir: Some(data.clone()), sync: Some(None), encryption: None, join_keys: None };
     // Inside the folder (it would be snapshotted).
     assert!(Repo::init_with(&root, &ext(root.join("store"))).is_err());
     // Not empty.

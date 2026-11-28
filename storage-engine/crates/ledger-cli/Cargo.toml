@@ -20,5 +20,6 @@ rpassword.workspace = true
 ledger-index = { path = "../ledger-index" }
 
 [dev-dependencies]
+walkdir.workspace = true
 tempfile.workspace = true
 blake3.workspace = true

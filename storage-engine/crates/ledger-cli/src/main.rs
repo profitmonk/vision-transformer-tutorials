@@ -53,8 +53,17 @@ enum Cmd {
         exclude_from_time_machine: bool,
         /// Encrypt the repository (passphrase from LEDGER_PASSPHRASE or a prompt).
         /// A recovery key is printed once.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "join")]
         encrypt: bool,
+        /// Join a repository through its remote (another machine): add it as
+        /// a remote and fetch it. An encrypted one asks for its passphrase
+        /// (or LEDGER_PASSPHRASE / LEDGER_RECOVERY_KEY). The folder is not
+        /// touched; `ledger restore <remote>/main` checks the files out.
+        #[arg(long, value_name = "URL")]
+        join: Option<String>,
+        /// Name for the joined remote.
+        #[arg(long, default_value = "origin", requires = "join")]
+        remote_name: String,
     },
     /// Reconnect a folder to its external store (after moving it to another disk).
     Attach {
@@ -442,7 +451,7 @@ fn repo_paths(repo: &Repo, dir: &Path, paths: Vec<PathBuf>) -> Result<Vec<PathBu
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let dir = cli.dir;
-    if let Cmd::Init { path, store, store_inside, exclude_from_time_machine, encrypt } = &cli.cmd {
+    if let Cmd::Init { path, store, store_inside, exclude_from_time_machine, encrypt, join, remote_name } = &cli.cmd {
         let p = path.clone().unwrap_or_else(|| dir.clone());
         let placement = match (store, store_inside) {
             (Some(d), _) => StorePlacement::External(d.clone()),
@@ -454,7 +463,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } else {
             None
         };
-        let (mut repo, report) = Repo::init_with(&p, &InitOptions { placement, encryption, ..Default::default() })?;
+        // Joining: read the remote first, so a bad URL creates nothing.
+        let joined = match join {
+            Some(url) => {
+                let parsed = ledger_core::remote::RemoteUrl::parse(url)?;
+                let remote = ledger_core::remote::open(&parsed)?;
+                if !remote.check_marker(false)? {
+                    bail!("{url} is not a ledger remote yet (nothing has been pushed to it)");
+                }
+                let keys = ledger_core::remote_keys::wrapped_keys(&remote)?;
+                Some((url.clone(), remote, keys))
+            }
+            None => None,
+        };
+        let join_keys = joined.as_ref().and_then(|(_, _, k)| k.clone());
+        let (mut repo, report) = Repo::init_with(&p, &InitOptions { placement, encryption, join_keys, ..Default::default() })?;
         if let Some(key) = &report.recovery_key {
             // ENC-6: shown once, never stored.
             println!("Encrypted repository. Recovery key (shown only once; store it somewhere safe):\n\n    {}\n", key.0.as_str());
@@ -487,6 +510,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
         );
         print_skipped(&snap.skipped);
         print_placeholders(&snap.placeholders);
+        if let Some((url, remote, _)) = joined {
+            sync::add_remote(&mut repo, remote_name, &url, false)?;
+            let rep = sync::fetch(&mut repo, remote_name, &remote, &sync::SyncOptions { progress: true, ..Default::default() })?;
+            let enc = if repo.is_encrypted() { " (encrypted)" } else { "" };
+            println!("Joined {url}{enc}: fetched {} object(s).", rep.objects_received);
+            // Into an empty folder, check the files out by fast-forwarding, so
+            // this machine continues the same history and can push. Otherwise
+            // leave the folder alone and say how (SYNC-6).
+            match sync::fast_forward(&mut repo, remote_name) {
+                Ok(ff) if ff.verified => println!("Checked out {} ({} change(s)). Verified.", ff.to.short(), ff.applied),
+                Ok(ff) => println!("Checked out {}; WARNING: verification found differences; run `ledger status`.", ff.to.short()),
+                Err(e) => println!(
+                    "The folder was not touched ({e:#}). `ledger fast-forward` or `ledger restore {remote_name}/main` checks the files out."
+                ),
+            }
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if let Cmd::Attach { store, path } = &cli.cmd {

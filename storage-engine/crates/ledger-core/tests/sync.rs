@@ -607,6 +607,13 @@ fn remote_holds_only_store_objects_and_refs() {
         if l.key.starts_with("packs/") {
             continue;
         }
+        // The one non-object entry: the key fingerprint, which for an
+        // unencrypted repository is just "plain" (specs/formats.md §12.9).
+        if l.key.starts_with("keys/") {
+            assert_eq!(l.key, ledger_core::remote_keys::REMOTE_FINGERPRINT);
+            assert_eq!(ra.objects.get(&l.key).unwrap(), b"plain\n");
+            continue;
+        }
         assert!(local.contains_key(&l.key), "remote key {} not in the local store", l.key);
         assert_eq!(ra.objects.get(&l.key).unwrap(), a.store.backend().get(&l.key).unwrap());
     }

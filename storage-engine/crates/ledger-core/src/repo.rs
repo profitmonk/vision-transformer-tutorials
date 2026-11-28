@@ -107,6 +107,10 @@ pub struct InitOptions {
     pub sync: Option<Option<platform::SyncInfo>>,
     /// Create an encrypted repository (REQUIREMENTS.md §12).
     pub encryption: Option<EncryptOptions>,
+    /// Join an existing encrypted repository: its wrapped key file (from a
+    /// remote, `remote_keys`). Unlocked with [`Unlock::Auto`] (passphrase or
+    /// recovery key), which also checks the secret before anything is used.
+    pub join_keys: Option<Vec<u8>>,
 }
 
 /// How to encrypt a new repository.
@@ -132,9 +136,43 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// Write a new store's `FORMAT` (and, if encrypting, its key file). Returns
-/// how to unlock it and the recovery key to show once.
-fn write_format(dir: &Path, encryption: Option<&EncryptOptions>) -> Result<(Unlock, Option<RecoveryKey>)> {
+/// Undo the first steps of creating a store (the directory was checked to be
+/// new or empty): remove only what `init` itself wrote.
+fn discard_new_store(dir: &Path) {
+    for f in [keys::KEYS_FILE, "FORMAT", location::STORE_MACHINE_FILE] {
+        let _ = fs::remove_file(dir.join(f));
+    }
+    let _ = fs::remove_dir(dir.join("objects"));
+}
+
+/// Write a file readable only by its owner, durably (a key file).
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Write a new store's `FORMAT` and, if encrypting, its key file: a new
+/// key, or a joined repository's existing one. Returns how to unlock it and,
+/// for a new key, the recovery key to show once.
+fn write_format(
+    dir: &Path,
+    encryption: Option<&EncryptOptions>,
+    join_keys: Option<&[u8]>,
+) -> Result<(Unlock, Option<RecoveryKey>)> {
+    if let Some(bytes) = join_keys {
+        if encryption.is_some() {
+            bail!("joining an encrypted repository uses its existing key; don't also ask for a new one");
+        }
+        let path = dir.join(keys::KEYS_FILE);
+        write_private(&path, bytes)?;
+        // Check the secret now, so a wrong passphrase fails before any use.
+        keys::unlock(&path, &Unlock::Auto).context("unlocking the joined repository's key")?;
+        fs::write(dir.join("FORMAT"), format!("{FORMAT_ENCRYPTED}\n"))?;
+        return Ok((Unlock::Auto, None));
+    }
     match encryption {
         None => {
             fs::write(dir.join("FORMAT"), "1\n")?;
@@ -491,18 +529,37 @@ impl Repo {
         data_dir: Option<&Path>,
         encryption: Option<&EncryptOptions>,
     ) -> Result<(Repo, Option<RecoveryKey>)> {
+        Self::init_inside_join(root, machine, data_dir, encryption, None)
+    }
+
+    fn init_inside_join(
+        root: PathBuf,
+        machine: Option<String>,
+        data_dir: Option<&Path>,
+        encryption: Option<&EncryptOptions>,
+        join_keys: Option<&[u8]>,
+    ) -> Result<(Repo, Option<RecoveryKey>)> {
         let dir = root.join(LEDGER_DIR);
         if fs::symlink_metadata(&dir).is_ok() {
             bail!("{} is already a ledger repository", root.display());
         }
         fs::create_dir_all(dir.join("objects"))?;
-        let (unlock, recovery) = write_format(&dir, encryption)?;
+        let (unlock, recovery) = match write_format(&dir, encryption, join_keys) {
+            Ok(v) => v,
+            Err(e) => {
+                // E.g. a wrong passphrase when joining: leave nothing behind,
+                // so the user can simply try again.
+                discard_new_store(&dir);
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        };
         if let Some(m) = machine {
             fs::write(dir.join(location::STORE_MACHINE_FILE), format!("{m}\n"))?;
         }
         platform::mark_store_unindexed(&dir)?;
         let mut repo = Self::open_store(root, dir, None, data_dir, &unlock)?;
-        let format = if recovery.is_some() { FORMAT_ENCRYPTED } else { "1" };
+        let format = if recovery.is_some() || join_keys.is_some() { FORMAT_ENCRYPTED } else { "1" };
         repo.meta.append_event("init", &format!("format={format} root={}", repo.root.display()))?;
         Ok((repo, recovery))
     }
@@ -551,7 +608,8 @@ impl Repo {
                     (Some(_), None) => bail!("cannot determine this machine's id (no HOME) for a store in a synced folder"),
                     (None, _) => None,
                 };
-                let (repo, recovery) = Self::init_inside(root, machine, data.as_deref(), opts.encryption.as_ref())?;
+                let (repo, recovery) =
+                    Self::init_inside_join(root, machine, data.as_deref(), opts.encryption.as_ref(), opts.join_keys.as_deref())?;
                 report.recovery_key = recovery.map(|r| Secret(r.display()));
                 Ok((repo, report))
             }
@@ -598,7 +656,13 @@ impl Repo {
                 }
                 let machine = platform::machine_id(&reg.data_dir)?;
                 fs::create_dir_all(store.join("objects"))?;
-                let (unlock, recovery) = write_format(&store, opts.encryption.as_ref())?;
+                let (unlock, recovery) = match write_format(&store, opts.encryption.as_ref(), opts.join_keys.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        discard_new_store(&store);
+                        return Err(e);
+                    }
+                };
                 report.recovery_key = recovery.map(|r| Secret(r.display()));
                 fs::write(store.join(location::STORE_MACHINE_FILE), format!("{machine}\n"))?;
                 platform::mark_store_unindexed(&store)?;

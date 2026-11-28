@@ -55,6 +55,14 @@ ledger log                   # every command asks again, or uses LEDGER_PASSPHRA
 LEDGER_RECOVERY_KEY=… ledger key passwd   # lost the passphrase: set a new one with the recovery key
 ```
 
+Another machine joins an encrypted repository through its remote; the remote holds only sealed objects plus the key file wrapped by your passphrase:
+
+```sh
+ledger remote add origin s3://bucket/ledger && ledger push    # first machine
+ledger init --join s3://bucket/ledger                          # second machine: asks for the passphrase, fetches, checks out
+```
+
+
 Read part of a big file from a snapshot, verified against its hashes without reading the rest:
 
 ```sh
@@ -287,7 +295,7 @@ crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 202 tests (a few minutes on a busy 4-core VM; the encryption suite is the slowest, since it re-reads objects after every tampered byte): unit, end-to-end, delta compression, range reads, encryption, platform safety, pinned format vectors, plus adversarial suites:
+Tests: `cargo test` runs 203 tests (a few minutes on a busy 4-core VM; the encryption suite is the slowest, since it re-reads objects after every tampered byte): unit, end-to-end, delta compression, range reads, encryption, platform safety, pinned format vectors, plus adversarial suites:
 
 - `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
 - `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;

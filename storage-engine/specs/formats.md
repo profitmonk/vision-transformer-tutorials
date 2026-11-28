@@ -488,3 +488,19 @@ Every received frame is decoded and checked against its ID before it is stored (
 ### 12.8 Remote GC (not implemented)
 
 A remote GC must treat every remote ref as a root, preserve I1, and keep unreferenced objects for a grace period longer than any push, since a push's objects are unreferenced until its ref CAS.
+### 12.9 Keys on a remote (encrypted repositories, SYNC-9)
+
+Two entries live beside the objects (under the remote's `objects/` key space, which object-key parsing ignores):
+
+| Key | Contents |
+|---|---|
+| `keys/fingerprint` | `"<fingerprint>\n"`. The keyed chunk ID (§1, keyed mode) of the 32-byte string `ledger remote key fingerprint v1`, under the repository's ID key; or `plain` for an unencrypted repository. Identifies the key without revealing anything about it or about any content. |
+| `keys/wrapped` | Encrypted repositories only: the repository's key file (§11.2), byte for byte. The master key inside is wrapped by Argon2id from the passphrase and by the recovery key, so the remote learns nothing it couldn't get by guessing passphrases offline. Choosing a strong passphrase is the user's protection here, as with any encrypted backup. |
+
+Rules:
+1. The first push to an empty remote writes `keys/wrapped` (if encrypted), then `keys/fingerprint`, and syncs both before any object.
+2. Push and fetch read `keys/fingerprint` first and refuse if it differs from the local repository's. A remote without a fingerprint was written before this rule, holds plaintext objects, and is accepted only by unencrypted repositories.
+3. `ledger init --join <url>` reads `keys/wrapped`, writes it as the new repository's key file, and unlocks it with the passphrase or recovery key before anything else. On failure it removes everything it created. It then adds the remote, fetches, and fast-forwards if the folder is empty.
+
+Remote refs hold commit IDs, which are keyed and therefore opaque. The event log and `meta.db` never leave the device. Together with sealed objects, that is what ENC-7 requires of metadata that leaves the device.
+

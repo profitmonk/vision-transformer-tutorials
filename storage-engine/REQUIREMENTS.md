@@ -179,7 +179,7 @@ Optional per repository (`ledger init --encrypt`). Design: `ARCHITECTURE.md` §9
 | ENC-4 | Object IDs MUST be keyed BLAKE3, so equal plaintext in different repositories has unrelated IDs. Dedup works within a repository only. | T `keyed_ids_differ_across_repositories_and_dedup_within_one`, `format_vectors::encrypted_vectors` | ✅ |
 | ENC-5 | Verified range reads (INT-4) MUST work on encrypted chunks, frame by frame. | T `verified_range_reads_on_encrypted_large_chunks`, `outboard::keyed_root_matches_keyed_blake3_and_verifies_ranges` | ✅ |
 | ENC-6 | Losing all key wrappings MUST be unrecoverable by design. A recovery key MUST be offered at setup and MUST be shown only once. | T `wrong_secrets_fail_cleanly_and_recovery_key_works`, CLI `init_encrypt_snapshot_unlock_and_change_passphrase`; A: the recovery key is printed by `init` only and never stored | ✅ |
-| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | Commits, trees and manifests are encrypted objects (T `encrypted_repository_roundtrip_and_reopen`); `RepoKeys::seal_blob` for refs and events (T `crypto::blobs_roundtrip_and_bind_context`) awaits sync, which does not exist yet; `meta.db` stays local and plaintext (L-13) | 🟡 |
+| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | T `encrypted_repositories_sync_by_joining` (leak scan of the whole remote); commits leave the device only as sealed objects, remote refs hold only keyed commit IDs, and the event log and `meta.db` never leave the device (`specs/formats.md` §12.9) | ✅ |
 
 ## 13. Sync (SYNC)
 
@@ -195,6 +195,7 @@ Implemented: `remote.rs`, `sync.rs`, `transfer.rs`; protocol in `specs/formats.m
 | SYNC-6 | Sync MUST NOT modify a working folder. Applying remote state to a folder is an explicit restore or checkout, with all RES guarantees. | T `two_repositories_sync_through_a_remote` (folder and `main` unchanged by fetch; `restore remotes/origin/main`; `fast_forward` refuses unsnapshotted edits) | ✅ |
 | SYNC-7 | The state of every in-flight object (queued, transferring, retrying with reason, failed with reason, done) MUST be observable. | T `interrupted_push_resumes_without_reuploading` (status file lists failed objects with reasons), `transfer::tests::*`; CLI `ledger sync status` | ✅ |
 | SYNC-8 | (= PLAT-4) Refuse to sync folders managed by another sync engine. Use `platform::sync_engine_for`. | CLI `refuses_cloud_synced_folders_unless_overridden` | ✅ |
+| SYNC-9 | Repositories with different encryption keys, or an encrypted and an unencrypted one, MUST NOT share a remote. Push and fetch MUST refuse; joining MUST use the remote's wrapped key and verify the passphrase before writing anything it keeps. | T `encrypted_repositories_sync_by_joining` (different key and unencrypted refused; a wrong passphrase leaves nothing behind) | ✅ |
 
 Also tested: `gc_keeps_unpushed_commits_and_remote_tracking_closures` (GC on either side keeps unpushed commits and every remote-tracking closure, GC-1), `pruned_history_fetches_as_shallow`, `remote_holds_only_store_objects_and_refs` (remote bytes = local store bytes; no sync-added metadata, relevant to ENC). Not implemented: remote GC (`specs/formats.md` §12.8).
 
@@ -258,9 +259,9 @@ Every model states the requirement IDs it checks. A model counterexample is a bu
 | ROB | 4 | 2 | 2 | 0 |
 | EFF | 3 | 3 | 0 | 0 |
 | PLAT | 11 | 5 | 4 | 2 |
-| ENC | 7 | 5 | 2 | 0 |
-| SYNC | 8 | 6 | 2 | 0 |
+| ENC | 7 | 6 | 1 | 0 |
+| SYNC | 9 | 7 | 2 | 0 |
 | SRCH | 6 | 5 | 1 | 0 |
-| **Total** | **81** | **56** | **23** | **2** |
+| **Total** | **82** | **58** | **22** | **2** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.
