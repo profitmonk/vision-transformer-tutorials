@@ -158,7 +158,7 @@ These requirements exist because Ledger will run on folders that other software 
 | PLAT-1 | The store (`.ledger/`) MUST NOT live inside a folder synced by another engine (iCloud Drive, Desktop & Documents in iCloud, Dropbox, OneDrive, Google Drive, `~/Library/CloudStorage/*`, `~/Library/Mobile Documents/*`) unless the user explicitly overrides. Ledger MUST support keeping the store **outside** the protected folder. | iCloud would upload gigabytes of pack files. SQLite databases synced by iCloud are known to corrupt. Conflict copies ("meta 2.db") would break the store. | ✅ T `synced_folder_gets_external_store_and_nothing_in_the_folder`, `two_machines_sharing_one_synced_folder_never_share_a_store`, `store_inside_a_synced_folder_is_refused_on_another_machine`, `moved_folder_is_found_again_and_copied_folder_can_attach`, `bad_external_store_locations_are_refused`, CLI `init_in_a_synced_folder_keeps_the_store_outside`, `store_inside_override_warns_and_explicit_store_works`; unit `classifies_macos_sync_locations` (macOS paths via the pure classifier; not yet run on a Mac) |
 | PLAT-2 | A snapshot MUST NOT trigger download ("hydration") of cloud placeholder files (macOS `SF_DATALESS`, Windows cloud files). Such files MUST be recorded from their previous version, or as metadata-only, and reported. They MUST NOT be read, recorded as deleted, or restored over. | Reading an evicted file forces iCloud to download it, which can fill the disk and is slow. Treating it as deleted would make undo delete the user's cloud copy. | 🟡 Decision and restore guard: T `placeholders_are_never_read_and_never_recorded_as_deleted`, `restore_refuses_to_touch_placeholders_unless_confirmed`, `deleting_a_folder_with_an_unrecorded_placeholder_is_refused`, `dataless_directories_are_not_entered`, `legacy_icloud_stubs_stand_for_the_evicted_file`, unit `placeholder_decisions`, `dataless_flag` (placeholders simulated on Linux). The real `st_flags & SF_DATALESS` probe is compiled for macOS but not yet run on one. Windows cloud files: not applicable yet. |
 | PLAT-3 | A provider evicting and re-downloading a file (metadata changes, identical content) MUST NOT appear as a content change. | It would cause spurious review noise and needless rehashing. | 🟡 T `placeholders_are_never_read_and_never_recorded_as_deleted` (simulated eviction makes no commit); diff is content-based, MtimeOnly is hidden. Real providers not yet tested. |
-| PLAT-4 | Ledger sync (§13) MUST refuse to sync a folder that another sync engine also manages, unless the user overrides. | Two sync engines on one folder form a write loop: Ledger restores, iCloud uploads, the other device downloads, Ledger's watcher snapshots… Conflict copies multiply. | ⏳ The detector is `platform::sync_engine_for` (canonical; used by PLAT-1). Enforcement belongs to sync (§13). |
+| PLAT-4 | Ledger sync (§13) MUST refuse to sync a folder that another sync engine also manages, unless the user overrides. | Two sync engines on one folder form a write loop: Ledger restores, iCloud uploads, the other device downloads, Ledger's watcher snapshots… Conflict copies multiply. | ✅ `remote add`, push and fetch check the folder, its store and any `file://` remote directory with `platform::sync_engine_for`; `--allow-cloud-folder` overrides. T (CLI) `refuses_cloud_synced_folders_unless_overridden` |
 | PLAT-5 | In a provider-managed folder, conflict copies created by the provider (e.g. `report 2.docx`) MUST be reported as ordinary new files. Ledger MUST NOT merge, rename or delete them on its own. | Ledger must never decide a sync conflict for the user. | ✅ T `conflict_copies_are_ordinary_files_with_an_informational_hint`, unit `conflict_copy_names`. `status`, `review` and the end of `run` label likely conflict copies; nothing is merged, renamed or deleted. |
 | PLAT-6 | Encryption keys stored in the OS keychain MUST be non-synchronizable by default (`kSecAttrSynchronizable = false`). iCloud Keychain sync is opt-in only. | Otherwise keys silently spread to every device on the Apple ID. | ⏳ |
 | PLAT-7 | The store MUST be excluded from OS indexing (Spotlight `.metadata_never_index`; Windows Search equivalent). Inclusion in OS backup (Time Machine) MUST be a documented user choice. | Spotlight indexing packs wastes CPU and could expose unencrypted content to system search. | 🟡 Every store gets `.metadata_never_index` (T `synced_folder_gets_external_store_and_nothing_in_the_folder`, CLI `plain_folders_keep_the_in_folder_store`; older stores get it on open, T `unsynced_folder_keeps_in_folder_store_and_old_repos_still_open`). Time Machine: backed up by default; `ledger init --exclude-from-time-machine` opts out (`tmutil addexclusion`; not yet run on a Mac). Documented in README. Windows Search: not applicable yet. |
@@ -183,18 +183,20 @@ Optional per repository (`ledger init --encrypt`). Design: `ARCHITECTURE.md` §9
 
 ## 13. Sync (SYNC)
 
-All planned; the design is in `ARCHITECTURE.md` §11.
+Implemented: `remote.rs`, `sync.rs`, `transfer.rs`; protocol in `specs/formats.md` §12, design in `ARCHITECTURE.md` §11. Remotes are `file://` directories and `s3://` buckets (OpenDAL). Every test in `tests/sync.rs` runs against a `file://` remote and, when `LEDGER_TEST_S3_BUCKET` is set, against a local S3 server (`testing/s3-local.sh`, moto); CLI coverage in `ledger-cli/tests/sync_cli.rs`.
 
-| ID | Requirement | Status |
-|---|---|---|
-| SYNC-1 | A ref MUST be updated on a receiving side only after that side holds the full closure of the new commit durably. The update is a compare-and-swap. | ⏳ (F planned) |
-| SYNC-2 | Divergent histories MUST NOT be overwritten. A failed compare-and-swap results in a fetch plus merge or branch, never a forced update. | ⏳ (F planned) |
-| SYNC-3 | Every received object MUST be verified (INT-1) before it is stored or used. | ⏳ |
-| SYNC-4 | An interrupted transfer MUST resume without re-sending objects already received and verified. | ⏳ |
-| SYNC-5 | One failing object MUST NOT block others. Failures are retried with backoff and reported with a reason. | ⏳ |
-| SYNC-6 | Sync MUST NOT modify a working folder. Applying remote state to a folder is an explicit restore or checkout, with all RES guarantees. | ⏳ |
-| SYNC-7 | The state of every in-flight object (queued, transferring, retrying with reason, failed with reason, done) MUST be observable. | ⏳ |
-| SYNC-8 | (= PLAT-4) Refuse to sync folders managed by another sync engine. Use `platform::sync_engine_for`. | ⏳ |
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| SYNC-1 | A ref MUST be updated on a receiving side only after that side holds the full closure of the new commit durably. The update is a compare-and-swap. | T `interrupted_push_resumes_without_reuploading` (ref untouched after a failed push), `interrupted_fetch_resumes`, `corrupted_remote_object_is_rejected_on_fetch` (tracking ref untouched), `remote::tests::file_ref_cas_never_overwrites_a_moved_ref`; A (commit-last ordering, `sync.rs`); F planned | 🟡 |
+| SYNC-2 | Divergent histories MUST NOT be overwritten. A failed compare-and-swap results in a fetch plus merge or branch, never a forced update. | T `concurrent_pushes_exactly_one_wins` (both pushes reach the CAS; one wins, the loser keeps everything and can restore either), `two_repositories_sync_through_a_remote` (diverged push refused); CLI `push_fetch_pull_fast_forward`; F planned. Merge is out of scope: the user restores or fast-forwards. | 🟡 |
+| SYNC-3 | Every received object MUST be verified (INT-1) before it is stored or used. | T `corrupted_remote_object_is_rejected_on_fetch` (flipped byte in a loose chunk and in a pack; nothing unverified stored) | ✅ |
+| SYNC-4 | An interrupted transfer MUST resume without re-sending objects already received and verified. | T `interrupted_push_resumes_without_reuploading` (no key PUT twice, no object in two packs), `interrupted_fetch_resumes` (rerun fetches only the missing chunk). Granularity: a pack that was not fully uploaded is rebuilt from its objects. | ✅ |
+| SYNC-5 | One failing object MUST NOT block others. Failures are retried with backoff and reported with a reason. | T `transfer::tests::failing_job_is_retried_and_does_not_block_others`, `interrupted_fetch_resumes` (only the missing object fails), `corrupted_remote_object_is_rejected_on_fetch` (bad object in a coalesced range retried alone) | ✅ |
+| SYNC-6 | Sync MUST NOT modify a working folder. Applying remote state to a folder is an explicit restore or checkout, with all RES guarantees. | T `two_repositories_sync_through_a_remote` (folder and `main` unchanged by fetch; `restore remotes/origin/main`; `fast_forward` refuses unsnapshotted edits) | ✅ |
+| SYNC-7 | The state of every in-flight object (queued, transferring, retrying with reason, failed with reason, done) MUST be observable. | T `interrupted_push_resumes_without_reuploading` (status file lists failed objects with reasons), `transfer::tests::*`; CLI `ledger sync status` | ✅ |
+| SYNC-8 | (= PLAT-4) Refuse to sync folders managed by another sync engine. Use `platform::sync_engine_for`. | CLI `refuses_cloud_synced_folders_unless_overridden` | ✅ |
+
+Also tested: `gc_keeps_unpushed_commits_and_remote_tracking_closures` (GC on either side keeps unpushed commits and every remote-tracking closure, GC-1), `pruned_history_fetches_as_shallow`, `remote_holds_only_store_objects_and_refs` (remote bytes = local store bytes; no sync-added metadata, relevant to ENC). Not implemented: remote GC (`specs/formats.md` §12.8).
 
 ## 14. Search (SRCH)
 
@@ -236,7 +238,7 @@ Implemented in `crates/ledger-index` (`ledger index`, `ledger search`); the desi
 | **Snapshot commit protocol**: object writes, fsync, scan-cache update and ref CAS, with crashes at every step and lost unsynced writes on power loss | DUR-1, DUR-2, DUR-3, DUR-6, CON-2 | TLA+/TLC (or Stateright) |
 | **GC and compaction** interleaved with crashes; the retention horizon | DUR-5, GC-1, GC-2, GC-4 | TLA+/TLC (or Stateright) |
 | **Restore protocol**: checkpoint, apply, post-snapshot, verify, with crashes | DUR-4, RES-4, RES-7 | TLA+/TLC (or Stateright) |
-| **Sync protocol**: two replicas, concurrent pushes, interrupted transfers | SYNC-1, SYNC-2, SYNC-4 | TLA+/TLC (or Stateright), once sync exists |
+| **Sync protocol**: two replicas, concurrent pushes, interrupted transfers | SYNC-1, SYNC-2, SYNC-4 | TLA+/TLC (or Stateright); the protocol to model is `specs/formats.md` §12 |
 | **Decoders**: frame header, pipeline, pack index, outboard node arithmetic | ROB-1, ROB-2, INT-1 (bounded) | Kani; Miri for UB |
 | **Path confinement**: restore's path handling never leaves the root | RES-3 | Kani over the path-joining helpers, plus property tests |
 
@@ -255,10 +257,10 @@ Every model states the requirement IDs it checks. A model counterexample is a bu
 | CON | 2 | 1 | 1 | 0 |
 | ROB | 4 | 2 | 2 | 0 |
 | EFF | 3 | 3 | 0 | 0 |
-| PLAT | 11 | 4 | 4 | 3 |
+| PLAT | 11 | 5 | 4 | 2 |
 | ENC | 7 | 5 | 2 | 0 |
-| SYNC | 8 | 0 | 0 | 8 |
+| SYNC | 8 | 6 | 2 | 0 |
 | SRCH | 6 | 5 | 1 | 0 |
-| **Total** | **81** | **49** | **21** | **11** |
+| **Total** | **81** | **56** | **23** | **2** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.

@@ -24,9 +24,11 @@ pub struct VerifyReport {
     pub outboards_missing: usize,
 }
 
-/// Retained commits: every ref back to the retention horizon (§13).
+/// Retained commits: every ref (including remote-tracking refs) back to the
+/// retention horizon (§13) or a shallow commit (sync).
 pub(crate) fn retained_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
     let horizon = repo.horizon()?;
+    let shallow = repo.shallow()?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut stack: Vec<ObjectId> = repo.meta.refs()?.into_iter().map(|(_, c)| c).collect();
@@ -35,7 +37,7 @@ pub(crate) fn retained_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
             continue;
         }
         out.push(cid);
-        if Some(cid) != horizon {
+        if Some(cid) != horizon && !shallow.contains(&cid) {
             stack.extend(repo.read_commit(&cid)?.parent_ids());
         }
     }

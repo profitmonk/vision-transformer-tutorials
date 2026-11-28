@@ -562,6 +562,108 @@ impl ObjectStore {
     pub fn delete_loose(&self, id: &ObjectId) -> Result<()> {
         self.backend.delete(&object_key(id))
     }
+
+    // ----- sync support (sync.rs) -----
+
+    /// The pack holding `id`, from the pack indexes read at open (not the
+    /// pending pack). None means "loose or absent".
+    pub fn pack_location(&self, id: &ObjectId) -> Option<PackLoc> {
+        self.index.read().unwrap().get(id).cloned()
+    }
+
+    /// Verify a stored frame against `id` without storing it (INT-1, SYNC-3).
+    /// A delta chunk's base must be readable from this store. Returns the
+    /// decoded bytes: a chunk's plaintext, or a structured object's encoding.
+    pub fn verify_raw(&self, id: &ObjectId, raw: &[u8]) -> Result<Vec<u8>> {
+        // Same decoding as local reads: sealed frames and keyed IDs in an
+        // encrypted repository (ENC-1/ENC-4), plain ones otherwise.
+        let seal = self.sealer(id);
+        let seal = seal.as_ref();
+        if id.kind() != Kind::Chunk {
+            let bytes = frame::decode_chunk_sealed(raw, seal).with_context(|| format!("decoding {id}"))?;
+            if self.object_id(id.kind(), &bytes) != *id {
+                bail!("integrity error: object {id} does not match its hash");
+            }
+            return Ok(bytes);
+        }
+        let plain = match frame::parse_header_sealed(raw, seal).with_context(|| format!("decoding {id}"))?.delta_base() {
+            None => frame::decode_chunk_sealed(raw, seal),
+            Some(base) => {
+                let base_plain = self.get_chunk_within(&base, MAX_DELTA_DEPTH - 1).with_context(|| format!("reading delta base of {id}"))?;
+                frame::decode_delta_chunk_sealed(raw, &base_plain, seal)
+            }
+        }
+        .with_context(|| format!("decoding {id}"))?;
+        if self.chunk_id(&plain) != *id {
+            bail!("integrity error: chunk {id} does not match its hash");
+        }
+        Ok(plain)
+    }
+
+    /// Store a frame received from another store (fetch), after verifying it
+    /// with [`Self::verify_raw`]. An outboard, if given, is in its stored form
+    /// (keystream-encrypted in an encrypted repository); it must match the
+    /// outboard rebuilt from the plaintext, and is stored first, as
+    /// `put_chunk` does. Not durable until [`Self::sync`].
+    pub fn put_raw_verified(&self, id: &ObjectId, raw: &[u8], outboard: Option<&[u8]>) -> Result<bool> {
+        let plain = self.verify_raw(id, raw)?;
+        if let Some(ob) = outboard {
+            if id.kind() != Kind::Chunk {
+                bail!("outboard given for non-chunk {id}");
+            }
+            let mut received = ob.to_vec();
+            if let Some(k) = &self.keys {
+                k.crypt_outboard(id, 0, &mut received);
+            }
+            if outboard::build_keyed(self.id_key(), &plain).1 != received {
+                bail!("integrity error: outboard of {id} is inconsistent with the chunk");
+            }
+            self.backend.put(&outboard_key(id), ob)?;
+        }
+        self.put_encoded(*id, raw, false)
+    }
+}
+
+/// Builds a pack (§4) from already-encoded frames, for writers that upload
+/// packs themselves (push). Same format and index order as the store's own packs.
+pub struct PackWriter(PackBuilder);
+
+impl Default for PackWriter {
+    fn default() -> Self {
+        Self(PackBuilder::new())
+    }
+}
+
+impl PackWriter {
+    /// Add a stored frame. Duplicates are ignored.
+    pub fn add(&mut self, id: ObjectId, raw: &[u8]) {
+        let p = &mut self.0;
+        if p.ids.contains_key(&id) {
+            return;
+        }
+        let off = p.buf.len() as u64;
+        p.buf.extend_from_slice(raw);
+        p.entries.push((id, off, raw.len() as u32));
+        p.ids.insert(id, (off, raw.len() as u32));
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.entries.is_empty()
+    }
+
+    pub fn ids(&self) -> Vec<ObjectId> {
+        self.0.entries.iter().map(|e| e.0).collect()
+    }
+
+    /// The pack's key (`packs/<hash>.pack`) and bytes.
+    pub fn finish(self) -> (String, Vec<u8>) {
+        let (bytes, _) = self.0.finish();
+        (format!("packs/{}.pack", blake3::hash(&bytes).to_hex()), bytes)
+    }
 }
 
 // ----- delta chunks (ARCHITECTURE.md §5.4, specs/formats.md §3) -----

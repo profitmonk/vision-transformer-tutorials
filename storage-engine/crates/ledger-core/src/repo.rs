@@ -84,6 +84,8 @@ pub const MAIN_REF: &str = "main";
 /// `.ledger/FORMAT` of an encrypted repository (specs/formats.md §10).
 pub const FORMAT_ENCRYPTED: &str = "1+enc";
 
+/// Setting holding the shallow commits (space-separated), see [`Repo::shallow`].
+pub const SHALLOW_SETTING: &str = "shallow";
 /// Where [`Repo::init_with`] puts the store (PLAT-1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum StorePlacement {
@@ -928,6 +930,7 @@ impl Repo {
     /// Commits from `from` following first parents (newest first).
     pub fn log(&self, from: Option<ObjectId>, limit: usize) -> Result<Vec<(ObjectId, Commit)>> {
         let horizon = self.horizon()?;
+        let shallow = self.shallow()?;
         let mut out = Vec::new();
         let mut cur = match from {
             Some(c) => Some(c),
@@ -938,7 +941,7 @@ impl Repo {
                 break;
             }
             let c = self.read_commit(&id)?;
-            cur = if Some(id) == horizon { None } else { c.parent_ids().first().copied() };
+            cur = if Some(id) == horizon || shallow.contains(&id) { None } else { c.parent_ids().first().copied() };
             out.push((id, c));
         }
         Ok(out)
@@ -947,6 +950,19 @@ impl Repo {
     /// The oldest retained commit; history before it has been pruned (§13).
     pub fn horizon(&self) -> Result<Option<ObjectId>> {
         self.meta.get_setting("horizon")?.filter(|s| !s.is_empty()).map(|s| ObjectId::parse(&s)).transpose()
+    }
+
+    /// Commits whose parents were never received because the remote they
+    /// were fetched from had already pruned them (sync). History walks stop
+    /// at them, as at the horizon.
+    pub fn shallow(&self) -> Result<HashSet<ObjectId>> {
+        let s = self.meta.get_setting(SHALLOW_SETTING)?.unwrap_or_default();
+        s.split_whitespace().map(ObjectId::parse).collect()
+    }
+
+    /// Does history end at `id` (the horizon, or a shallow commit)?
+    pub fn history_ends_at(&self, id: &ObjectId) -> Result<bool> {
+        Ok(self.horizon()? == Some(*id) || self.shallow()?.contains(id))
     }
 
     /// The store directory (`<root>/.ledger`, or the external store).
@@ -967,6 +983,11 @@ impl Repo {
         };
         let mut id = match base {
             "HEAD" | "head" | "main" | "" => self.head()?.ok_or_else(|| anyhow!("no snapshots yet"))?,
+            // Other refs, e.g. `remotes/origin/main` (or `origin/main`).
+            s if s.contains('/') && self.meta.get_ref(s)?.is_some() => self.meta.get_ref(s)?.unwrap(),
+            s if s.contains('/') && self.meta.get_ref(&format!("remotes/{s}"))?.is_some() => {
+                self.meta.get_ref(&format!("remotes/{s}"))?.unwrap()
+            }
             s => {
                 if let Ok(id) = ObjectId::parse(s) {
                     if id.kind() == Kind::Commit && s.len() == 54 {
@@ -992,7 +1013,7 @@ impl Repo {
         };
         let horizon = self.horizon()?;
         for _ in 0..back {
-            if Some(id) == horizon {
+            if Some(id) == horizon || self.shallow()?.contains(&id) {
                 bail!("{spec}: history before {} was pruned by `ledger gc`", id.short());
             }
             id = *self

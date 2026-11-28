@@ -15,10 +15,13 @@ pub mod location;
 pub mod objects;
 pub mod outboard;
 pub mod platform;
+pub mod remote;
 pub mod repo;
 pub mod restore;
 pub mod session;
 pub mod store;
+pub mod sync;
+pub mod transfer;
 pub mod verify;
 
 pub use id::{Kind, ObjectId};

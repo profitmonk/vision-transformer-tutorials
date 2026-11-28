@@ -455,7 +455,20 @@ Query latency (whole `ledger search` process, 20 queries × 3, sign-bit vectors,
 
 ---
 
-## 11. Transfer and sync protocol (post-MVP)
+## 11. Transfer and sync protocol
+
+**Implemented (v1 sync):** `ledger push` / `fetch` / `pull` / `fast-forward` against `file://` directories and `s3://` buckets. The byte-level protocol, ref CAS and consistency assumptions are in `specs/formats.md` §12; this section keeps the design sketch. Decisions:
+
+- **No server.** A remote is plain object storage holding the local store's own keys (packs, loose objects, outboards) plus small ref objects. Clients do the walking; the "server" steps below are GET/HEAD/ranged GET.
+- **Ref CAS on object storage:** S3 conditional writes (`If-None-Match: *` to create, `If-Match: <etag>` to replace; probed once per remote, refused if the server ignores them); `file://` uses `flock` + atomic rename. No lock service, no DynamoDB table.
+- **Closure invariant:** commits are written last, so "remote has commit" means "remote has its closure". Push and fetch stop walking history there, and diff each new tree against its parent's tree, so incremental transfers cost what changed.
+- **S3 client: Apache OpenDAL** (as planned in §6), behind the sync `Backend` trait: each call blocks on a shared tokio runtime, and a thread pool (`transfer.rs`) keeps many requests in flight. The local path is untouched (no async, no new locks). OpenDAL over the AWS SDK: smaller, one API for S3/R2/GCS/Azure later, and first-class conditional writes; over a hand-written signer: SigV4, retries of streaming bodies, and virtual-host/path-style quirks are not worth owning.
+- **Packs on push:** small objects are re-packed into new ~32 MiB packs (one PUT each) rather than copying local packs, which hold objects the remote may already have (or garbage). Fetch reads remote pack indexes and coalesces ranged GETs.
+- **Never touches the folder:** fetch moves only `remotes/<name>/main`. Applying is `ledger restore remotes/<name>/main` (a new local commit, all RES guarantees) or `ledger fast-forward` when `main` is an ancestor and the folder is clean. Merge is out of scope.
+- **GC:** remote-tracking refs are GC roots locally. There is no remote GC yet (constraints in `specs/formats.md` §12.8).
+
+The original sketch:
+
 
 ```
 client → server:  WANT ref "workspaces/docs/main"
