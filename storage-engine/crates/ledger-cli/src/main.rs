@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use ledger_core::diff::{diff_trees, summarize, Summary};
 use ledger_core::objects::{Author, EntryKind};
-use ledger_core::repo::{Repo, SnapshotOptions};
+use ledger_core::platform::{self, PlaceholderRecord};
+use ledger_core::repo::{InitOptions, Repo, SnapshotOptions, StorePlacement};
 use ledger_core::restore::{restore, RestoreOptions};
 use ledger_core::gc::{gc, GcOptions};
 use ledger_core::{session, verify};
@@ -31,7 +32,29 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Start protecting a folder.
-    Init { path: Option<PathBuf> },
+    ///
+    /// In a folder synced by iCloud Drive, Dropbox, OneDrive or Google Drive
+    /// the store is kept outside the folder automatically.
+    Init {
+        path: Option<PathBuf>,
+        /// Keep the store outside the folder: in DIR, or (without DIR) in
+        /// the per-machine data directory.
+        #[arg(long, value_name = "DIR", num_args = 0..=1, conflicts_with = "store_inside")]
+        store: Option<Option<PathBuf>>,
+        /// Keep the store in the folder (`.ledger/`) even if the folder is
+        /// synced by a cloud service. Not recommended.
+        #[arg(long)]
+        store_inside: bool,
+        /// macOS: exclude the store from Time Machine backups (default: backed up).
+        #[arg(long)]
+        exclude_from_time_machine: bool,
+    },
+    /// Reconnect a folder to its external store (after moving it to another disk).
+    Attach {
+        #[arg(long, value_name = "DIR")]
+        store: PathBuf,
+        path: Option<PathBuf>,
+    },
     /// Take a snapshot now.
     Snapshot {
         #[arg(short, long, default_value = "manual snapshot")]
@@ -63,7 +86,13 @@ enum Cmd {
         limit: usize,
     },
     /// Restore the folder, or selected paths, to a snapshot.
-    Restore { commit: String, paths: Vec<PathBuf> },
+    Restore {
+        commit: String,
+        paths: Vec<PathBuf>,
+        /// Replace or delete files that are cloud placeholders (not downloaded).
+        #[arg(long)]
+        overwrite_cloud_placeholders: bool,
+    },
     /// Print a file as it was in a snapshot.
     Cat {
         commit: String,
@@ -107,6 +136,9 @@ enum Cmd {
         /// Undo even if the paths changed after the session ended.
         #[arg(long)]
         force: bool,
+        /// Replace or delete files that are cloud placeholders (not downloaded).
+        #[arg(long)]
+        overwrite_cloud_placeholders: bool,
     },
     /// Verify every stored object and the event log.
     Verify,
@@ -198,6 +230,36 @@ fn print_skipped(skipped: &[(PathBuf, String)]) {
     }
 }
 
+/// PLAT-2: files the cloud provider has not downloaded to this computer.
+fn print_placeholders(ph: &[(PathBuf, PlaceholderRecord)]) {
+    if ph.is_empty() {
+        return;
+    }
+    let unrecorded: Vec<&PathBuf> = ph.iter().filter(|(_, r)| *r == PlaceholderRecord::NotRecorded).map(|(p, _)| p).collect();
+    eprintln!(
+        "  {} cloud placeholder(s) not downloaded on this computer were left unread (recorded as their last known version).",
+        ph.len()
+    );
+    if !unrecorded.is_empty() {
+        eprintln!("  {} of them have no earlier version and are not in this snapshot (not treated as deleted):", unrecorded.len());
+        for p in unrecorded.iter().take(10) {
+            eprintln!("    {}", p.display());
+        }
+    }
+}
+
+/// PLAT-5: label likely provider conflict copies (informational only).
+fn print_conflict_hints(repo: &Repo, tree: &ledger_core::ObjectId, changes: &[ledger_core::diff::Change]) {
+    let Ok(hints) = platform::conflict_copy_hints(repo, tree, changes) else { return };
+    if hints.is_empty() {
+        return;
+    }
+    println!("  Possible sync conflict copies (Ledger never merges or deletes these; compare and keep what you want):");
+    for h in hints.iter().take(10) {
+        println!("    ℹ  {h}");
+    }
+}
+
 fn print_ignored(n: usize) {
     if n > 0 {
         println!("{n} path(s) left untouched because .ledgerignore excludes them.");
@@ -250,9 +312,31 @@ fn repo_paths(repo: &Repo, dir: &Path, paths: Vec<PathBuf>) -> Result<Vec<PathBu
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let dir = cli.dir;
-    if let Cmd::Init { path } = &cli.cmd {
+    if let Cmd::Init { path, store, store_inside, exclude_from_time_machine } = &cli.cmd {
         let p = path.clone().unwrap_or_else(|| dir.clone());
-        let mut repo = Repo::init(&p)?;
+        let placement = match (store, store_inside) {
+            (Some(d), _) => StorePlacement::External(d.clone()),
+            (None, true) => StorePlacement::Inside,
+            (None, false) => StorePlacement::Auto,
+        };
+        let (mut repo, report) = Repo::init_with(&p, &InitOptions { placement, ..Default::default() })?;
+        if let (Some(s), true) = (&report.sync, report.external) {
+            println!("{}.", s.describe());
+            println!(
+                "Keeping Ledger's store outside it, at {}, so it is never uploaded or synced to your other computers.",
+                repo.ledger_dir().display()
+            );
+            println!("Nothing is added to the folder. Each computer that protects this folder keeps its own history.");
+        } else if report.external {
+            println!("Store: {}", repo.ledger_dir().display());
+        }
+        for w in &report.warnings {
+            eprintln!("ledger: warning: {w}");
+        }
+        if *exclude_from_time_machine {
+            platform::exclude_from_time_machine(&repo.ledger_dir())?;
+            println!("Excluded the store from Time Machine.");
+        }
         let snap = repo.snapshot(&SnapshotOptions::new("initial snapshot", Author::human(user_name())))?;
         println!(
             "Protecting {} ({} files, {}). Initial snapshot {}.",
@@ -262,6 +346,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             snap.commit.map(|c| c.short()).unwrap_or_default()
         );
         print_skipped(&snap.skipped);
+        print_placeholders(&snap.placeholders);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Cmd::Attach { store, path } = &cli.cmd {
+        let repo = Repo::attach(&path.clone().unwrap_or_else(|| dir.clone()), store, None)?;
+        println!("{} now uses the store {}.", repo.root().display(), repo.ledger_dir().display());
         return Ok(ExitCode::SUCCESS);
     }
     if let Cmd::Run { name, no_checkpoints, quiet_secs, command } = cli.cmd {
@@ -269,7 +359,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     let mut repo = Repo::open(&dir)?;
     match cli.cmd {
-        Cmd::Init { .. } | Cmd::Run { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Attach { .. } | Cmd::Run { .. } => unreachable!(),
         Cmd::Snapshot { message, allow_empty } => {
             let mut o = SnapshotOptions::new(message, Author::human(user_name()));
             o.allow_empty = allow_empty;
@@ -294,6 +384,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("  {} path(s) excluded by .ledgerignore", st.ignored_by_rules);
             }
             print_skipped(&s.skipped);
+            print_placeholders(&s.placeholders);
         }
         Cmd::Status { limit } => {
             let head_tree = repo.head()?.map(|h| repo.read_commit(&h)).transpose()?.map(|c| c.tree_id());
@@ -301,7 +392,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let changes = diff_trees(&repo, head_tree, Some(probe.tree))?;
             let before = head_tree.map(|t| count_files(&repo, &t)).transpose()?;
             print_summary(&summarize(&changes, before), limit);
+            print_conflict_hints(&repo, &probe.tree, &changes);
             print_skipped(&probe.skipped);
+            print_placeholders(&probe.placeholders);
         }
         Cmd::Log { limit } => {
             for (id, c) in repo.log(None, limit)? {
@@ -333,7 +426,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let before = count_files(&repo, &from_tree)?;
             print_summary(&summarize(&diff_trees(&repo, Some(from_tree), Some(to_tree))?, Some(before)), limit);
         }
-        Cmd::Restore { commit, paths } => {
+        Cmd::Restore { commit, paths, overwrite_cloud_placeholders } => {
+            repo.platform.allow_placeholder_overwrite = overwrite_cloud_placeholders;
             let target = repo.resolve(&commit)?;
             let paths = repo_paths(&repo, &dir, paths)?;
             let out = restore(&mut repo, &RestoreOptions { target, paths, message: None, session: None })?;
@@ -384,6 +478,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Review { id, limit } => {
             let (changes, before) = session::review(&repo, id)?;
             print_summary(&summarize(&changes, Some(before)), limit);
+            if let Some(end) = repo.meta.session(id)?.and_then(|s| s.end) {
+                print_conflict_hints(&repo, &repo.read_commit(&end)?.tree_id(), &changes);
+            }
             let commits = session::session_commits(&repo, id)?;
             if commits.len() > 1 {
                 println!("\nCheckpoints during the session (restore any with `ledger restore <id>`):");
@@ -396,7 +493,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             session::accept(&mut repo, id)?;
             println!("Session {id} accepted.");
         }
-        Cmd::Undo { id, paths, force } => {
+        Cmd::Undo { id, paths, force, overwrite_cloud_placeholders } => {
+            repo.platform.allow_placeholder_overwrite = overwrite_cloud_placeholders;
             let paths = repo_paths(&repo, &dir, paths)?;
             let out = session::undo(&mut repo, id, paths, force)?;
             if out.applied == 0 {
@@ -431,6 +529,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Stats => {
             let s = verify::stats(&repo)?;
+            println!(
+                "Store:                {}{}",
+                repo.ledger_dir().display(),
+                if repo.binding().is_some() { " (outside the folder)" } else { "" }
+            );
             println!("Snapshots:            {}", s.commits);
             println!("Latest snapshot:      {} files, {}", s.head_files, human(s.head_bytes));
             println!("All snapshots (full): {}", human(s.all_snapshots_bytes));
@@ -570,6 +673,9 @@ fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoin
     let fin = session::finish(&mut repo, id, &agent)?;
     eprintln!("\nledger: session {id} ended ({status}). Changes:");
     print_summary(&summarize(&fin.changes, Some(fin.files_before)), 50);
+    if let Ok(c) = repo.read_commit(&fin.end) {
+        print_conflict_hints(&repo, &c.tree_id(), &fin.changes);
+    }
     print_skipped(&fin.skipped);
     let n_checkpoints = session::session_commits(&repo, id)?.len().saturating_sub(1);
     if n_checkpoints > 0 {

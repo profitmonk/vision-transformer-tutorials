@@ -7,6 +7,8 @@ use crate::meta::{now, Meta, ScanEntry};
 use crate::objects::{
     Author, ChunkRef, Commit, EntryKind, Manifest, Tree, TreeEntry, MANIFEST_FANOUT,
 };
+use crate::location::{self, Binding, Registry};
+use crate::platform::{self, PlaceholderRecord, PlatformPolicy};
 use crate::store::{ObjectStore, PutChunk};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
@@ -73,12 +75,48 @@ fn store_err(e: anyhow::Error) -> anyhow::Error {
 }
 pub const MAIN_REF: &str = "main";
 
+/// Where [`Repo::init_with`] puts the store (PLAT-1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StorePlacement {
+    /// In the folder, unless a cloud sync engine manages it (then external).
+    #[default]
+    Auto,
+    /// `<folder>/.ledger`, even in a synced folder (explicit override).
+    Inside,
+    /// Outside the folder: this directory, or `<data dir>/stores/<repo-id>`.
+    External(Option<PathBuf>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InitOptions {
+    pub placement: StorePlacement,
+    /// Per-machine data directory (registry); `None` = [`platform::data_dir`].
+    pub data_dir: Option<PathBuf>,
+    /// Use this sync classification instead of detecting it (tests).
+    pub sync: Option<Option<platform::SyncInfo>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InitReport {
+    /// The sync engine managing the folder, if any.
+    pub sync: Option<platform::SyncInfo>,
+    /// The store was put outside the folder.
+    pub external: bool,
+    pub warnings: Vec<String>,
+}
+
 /// Files modified this recently are not trusted to the scan cache ("racy git"
 /// problem): a write within the same timestamp tick could otherwise be missed.
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
 
 pub struct Repo {
     root: PathBuf,
+    /// The store directory: `<root>/.ledger`, or an external store (PLAT-1).
+    store_dir: PathBuf,
+    /// The registry entry, for an external store.
+    binding: Option<Binding>,
+    /// Cloud-placeholder and filesystem-name behaviour (§11).
+    pub platform: PlatformPolicy,
     pub store: ObjectStore,
     pub meta: Meta,
     /// Exclusive lock on `.ledger/lock`, held for the life of this handle, so
@@ -90,6 +128,8 @@ pub struct Repo {
 pub struct SnapshotStats {
     /// Paths skipped by `.ledgerignore` (a skipped directory counts once).
     pub ignored_by_rules: u64,
+    /// Cloud placeholders seen (not read).
+    pub placeholders: u64,
     pub files: u64,
     pub dirs: u64,
     pub symlinks: u64,
@@ -138,6 +178,9 @@ pub struct Snapshot {
     /// FIFOs, sockets and devices: deliberately not recorded. Unlike
     /// `skipped`, these are not failures and don't make a restore unsafe.
     pub ignored: Vec<PathBuf>,
+    /// Cloud placeholders (evicted iCloud/File Provider files, PLAT-2): never
+    /// opened, never recorded as deleted. Paths are relative to the root.
+    pub placeholders: Vec<(PathBuf, PlaceholderRecord)>,
 }
 
 fn now_ns() -> i64 {
@@ -380,25 +423,189 @@ fn process_file(
 }
 
 impl Repo {
+    /// Start protecting `root` with a store in `<root>/.ledger` (no sync
+    /// detection: callers that want PLAT-1 placement use [`Repo::init_with`]).
     pub fn init(root: &Path) -> Result<Repo> {
         let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
+        Self::init_inside(root, None, None)
+    }
+
+    fn init_inside(root: PathBuf, machine: Option<String>, data_dir: Option<&Path>) -> Result<Repo> {
         let dir = root.join(LEDGER_DIR);
-        if dir.exists() {
+        if fs::symlink_metadata(&dir).is_ok() {
             bail!("{} is already a ledger repository", root.display());
         }
         fs::create_dir_all(dir.join("objects"))?;
         fs::write(dir.join("FORMAT"), "1\n")?;
-        let mut repo = Self::open_at(root)?;
+        if let Some(m) = machine {
+            fs::write(dir.join(location::STORE_MACHINE_FILE), format!("{m}\n"))?;
+        }
+        platform::mark_store_unindexed(&dir)?;
+        let mut repo = Self::open_store(root, dir, None, data_dir)?;
         repo.meta.append_event("init", &format!("format=1 root={}", repo.root.display()))?;
         Ok(repo)
     }
 
-    fn open_at(root: PathBuf) -> Result<Repo> {
+    /// Start protecting `root`, placing the store per PLAT-1: inside the
+    /// folder normally, outside it (in the per-machine data directory) when
+    /// the folder is managed by a cloud sync engine.
+    pub fn init_with(root: &Path, opts: &InitOptions) -> Result<(Repo, InitReport)> {
+        let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
+        let data = opts.data_dir.clone().or_else(platform::data_dir);
+        let reg = data.as_deref().map(Registry::new);
+        let already = |reg: Option<&Registry>| -> Result<()> {
+            if fs::symlink_metadata(root.join(LEDGER_DIR)).is_ok() {
+                bail!("{} is already a ledger repository", root.display());
+            }
+            if let Some(b) = reg.and_then(|r| r.entries().into_iter().find(|b| b.folder == root)) {
+                bail!("{} is already a ledger repository (store {})", root.display(), b.store.display());
+            }
+            Ok(())
+        };
+        already(reg.as_ref())?;
+        let sync = match &opts.sync {
+            Some(s) => s.clone(),
+            None => platform::sync_engine_for(&root),
+        };
+        let placement = match (&opts.placement, &sync) {
+            (StorePlacement::Auto, Some(_)) => StorePlacement::External(None),
+            (StorePlacement::Auto, None) => StorePlacement::Inside,
+            (p, _) => p.clone(),
+        };
+        let mut report = InitReport { sync: sync.clone(), external: false, warnings: vec![] };
+        match placement {
+            StorePlacement::Auto => unreachable!(),
+            StorePlacement::Inside => {
+                // In a synced folder the store would be uploaded, and could
+                // reach another computer: mark it as this machine's only.
+                let machine = match (&sync, data.as_deref()) {
+                    (Some(s), Some(d)) => {
+                        report.warnings.push(format!(
+                            "{}. The store (.ledger) will be uploaded with your files, and opening it from two \
+                             computers can corrupt it, so Ledger will refuse to open it on any other computer.",
+                            s.describe()
+                        ));
+                        Some(platform::machine_id(d)?)
+                    }
+                    (Some(_), None) => bail!("cannot determine this machine's id (no HOME) for a store in a synced folder"),
+                    (None, _) => None,
+                };
+                Ok((Self::init_inside(root, machine, data.as_deref())?, report))
+            }
+            StorePlacement::External(dir) => {
+                let reg = reg.ok_or_else(|| anyhow!("no per-machine data directory (HOME is not set); use --store <dir>"))?;
+                let _guard = reg.lock()?;
+                already(Some(&reg))?;
+                let repo_id = platform::random_hex16()?;
+                let store = dir.unwrap_or_else(|| reg.default_store(&repo_id));
+                let store = if store.is_absolute() { store } else { std::env::current_dir()?.join(store) };
+                // Lexical check first, so a refused location is never created
+                // inside the folder; the canonical check below catches symlinks.
+                let mut lexical = PathBuf::new();
+                for c in store.components() {
+                    match c {
+                        std::path::Component::ParentDir => {
+                            lexical.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        c => lexical.push(c),
+                    }
+                }
+                if lexical.starts_with(&root) {
+                    bail!(
+                        "the store {} must be outside the folder {} (use --store-inside to keep it in the folder)",
+                        store.display(),
+                        root.display()
+                    );
+                }
+                fs::create_dir_all(&store).with_context(|| format!("creating {}", store.display()))?;
+                let store = store.canonicalize()?;
+                if store.starts_with(&root) || root.starts_with(&store) {
+                    bail!(
+                        "the store {} must be outside the folder {} (use --store-inside to keep it in the folder)",
+                        store.display(),
+                        root.display()
+                    );
+                }
+                if let Some(s) = platform::sync_engine_for(&store) {
+                    bail!("cannot put the store in {}: {}. Choose a location that is not synced.", store.display(), s.describe());
+                }
+                if fs::read_dir(&store)?.next().is_some() {
+                    bail!("{} is not empty; choose a new or empty directory for the store", store.display());
+                }
+                let machine = platform::machine_id(&reg.data_dir)?;
+                fs::create_dir_all(store.join("objects"))?;
+                fs::write(store.join("FORMAT"), "1\n")?;
+                fs::write(store.join(location::STORE_MACHINE_FILE), format!("{machine}\n"))?;
+                platform::mark_store_unindexed(&store)?;
+                let (folder_dev, folder_ino) = location::folder_id(&root)?;
+                let b = Binding { repo_id, folder: root.clone(), folder_dev, folder_ino, store, machine };
+                // The registry entry is written last: until then the store is
+                // an orphan directory, never a half-made repository.
+                reg.put(&b)?;
+                let mut repo = Self::open_store(root, b.store.clone(), Some(b.clone()), Some(&reg.data_dir))?;
+                repo.meta.append_event(
+                    "init",
+                    &format!("format=1 root={} store={} repo-id={}", repo.root.display(), b.store.display(), b.repo_id),
+                )?;
+                report.external = true;
+                Ok((repo, report))
+            }
+        }
+    }
+
+    /// Bind `root` to an existing external store (e.g. after the folder was
+    /// copied or moved to another volume, where move detection can't follow).
+    pub fn attach(root: &Path, store: &Path, data_dir: Option<&Path>) -> Result<Repo> {
+        let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
+        let store = store.canonicalize().with_context(|| format!("{} does not exist", store.display()))?;
+        let data = data_dir.map(Path::to_path_buf).or_else(platform::data_dir).ok_or_else(|| anyhow!("HOME is not set"))?;
+        let reg = Registry::new(&data);
+        let text = fs::read_to_string(store.join(location::STORE_BINDING_FILE))
+            .with_context(|| format!("{} is not an external ledger store", store.display()))?;
+        let mut b = Binding::decode(&text)?;
+        location::check_machine(&store, Some(&data))?;
+        if fs::symlink_metadata(root.join(LEDGER_DIR)).is_ok() {
+            bail!("{} already has an in-folder store", root.display());
+        }
+        let _guard = reg.lock()?;
+        if let Some(o) = reg.entries().into_iter().find(|o| o.folder == root && o.repo_id != b.repo_id) {
+            bail!("{} is already bound to store {}", root.display(), o.store.display());
+        }
+        let old = b.folder.clone();
+        (b.folder_dev, b.folder_ino) = location::folder_id(&root)?;
+        b.folder = root.clone();
+        b.store = store.clone();
+        reg.put(&b)?;
+        let mut repo = Self::open_store(root, store, Some(b), Some(&data))?;
+        repo.meta.append_event("attach", &format!("root={} previous-root={}", repo.root.display(), old.display()))?;
+        Ok(repo)
+    }
+
+    fn open_at(root: PathBuf, data_dir: Option<&Path>) -> Result<Repo> {
         let dir = root.join(LEDGER_DIR);
+        Self::open_store(root, dir, None, data_dir)
+    }
+
+    fn open_external(root: PathBuf, b: Binding, data_dir: Option<&Path>) -> Result<Repo> {
+        if !b.store.is_dir() {
+            bail!("the store for {} ({}) is missing", root.display(), b.store.display());
+        }
+        let copy = fs::read_to_string(b.store.join(location::STORE_BINDING_FILE))
+            .ok()
+            .and_then(|s| Binding::decode(&s).ok());
+        if copy.as_ref().map(|c| c.repo_id.as_str()) != Some(b.repo_id.as_str()) {
+            bail!("{} does not hold repository {} (registered for {})", b.store.display(), b.repo_id, root.display());
+        }
+        Self::open_store(root, b.store.clone(), Some(b), data_dir)
+    }
+
+    fn open_store(root: PathBuf, dir: PathBuf, binding: Option<Binding>, data_dir: Option<&Path>) -> Result<Repo> {
         let fmt = fs::read_to_string(dir.join("FORMAT")).unwrap_or_default();
         if fmt.trim() != "1" {
             bail!("unsupported repository format {:?} in {}", fmt.trim(), dir.display());
         }
+        location::check_machine(&dir, data_dir)?;
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -408,26 +615,69 @@ impl Repo {
             }
             Err(fs::TryLockError::Error(e)) => return Err(e).context("locking the repository"),
         }
+        // Stores made before PLAT-7 get the Spotlight marker on first open.
+        let _ = platform::mark_store_unindexed(&dir);
         Ok(Repo {
             store: ObjectStore::local(&dir.join("objects"))?,
             meta: Meta::open(&dir.join("meta.db"))?,
             root,
+            store_dir: dir,
+            binding,
+            platform: PlatformPolicy::default(),
             _lock: lock,
         })
     }
 
     /// Open the repository containing `start` (searching parent directories).
     pub fn open(start: &Path) -> Result<Repo> {
+        Self::open_with(start, platform::data_dir().as_deref())
+    }
+
+    /// [`Repo::open`] with an explicit per-machine data directory (registry).
+    ///
+    /// The nearest folder that is a repository wins, whether its store is in
+    /// the folder (`.ledger/`) or registered externally. A folder registered
+    /// externally that was moved or renamed on the same volume is found by
+    /// its device and inode, and the registry is updated.
+    pub fn open_with(start: &Path, data_dir: Option<&Path>) -> Result<Repo> {
         let start = start.canonicalize().with_context(|| format!("{} does not exist", start.display()))?;
-        let mut cur = start.as_path();
-        loop {
-            if cur.join(LEDGER_DIR).is_dir() {
-                return Self::open_at(cur.to_path_buf());
+        let entries = data_dir.map(|d| Registry::new(d).entries()).unwrap_or_default();
+        for cur in start.ancestors() {
+            let inside = cur.join(LEDGER_DIR).is_dir();
+            let ext: Vec<&Binding> = entries.iter().filter(|b| b.folder == cur).collect();
+            match (inside, ext.as_slice()) {
+                (true, []) => return Self::open_at(cur.to_path_buf(), data_dir),
+                (false, [b]) => return Self::open_external(cur.to_path_buf(), (*b).clone(), data_dir),
+                (false, []) => {}
+                _ => bail!(
+                    "{} has more than one ledger store (an in-folder .ledger and/or several registered stores); \
+                     remove the one you don't use",
+                    cur.display()
+                ),
             }
-            cur = cur.parent().ok_or_else(|| {
-                anyhow!("not inside a ledger repository (run `ledger init` in the folder to protect)")
-            })?;
         }
+        // Moved or renamed folder?
+        if let Some(data) = data_dir {
+            for cur in start.ancestors() {
+                let Ok(id) = location::folder_id(cur) else { continue };
+                let moved: Vec<&Binding> = entries
+                    .iter()
+                    .filter(|b| (b.folder_dev, b.folder_ino) == id && location::folder_id(&b.folder).ok() != Some(id))
+                    .collect();
+                if let [b] = moved.as_slice() {
+                    let reg = Registry::new(data);
+                    let _guard = reg.lock()?;
+                    let mut nb = (*b).clone();
+                    nb.folder = cur.to_path_buf();
+                    reg.put(&nb)?;
+                    eprintln!("ledger: {} was moved to {}; updated its store registration", b.folder.display(), cur.display());
+                    let mut repo = Self::open_external(cur.to_path_buf(), nb, data_dir)?;
+                    repo.meta.append_event("moved", &format!("root={} previous-root={}", cur.display(), b.folder.display()))?;
+                    return Ok(repo);
+                }
+            }
+        }
+        bail!("not inside a ledger repository (run `ledger init` in the folder to protect)")
     }
 
     pub fn root(&self) -> &Path {
@@ -555,8 +805,14 @@ impl Repo {
         self.meta.get_setting("horizon")?.filter(|s| !s.is_empty()).map(|s| ObjectId::parse(&s)).transpose()
     }
 
+    /// The store directory (`<root>/.ledger`, or the external store).
     pub fn ledger_dir(&self) -> PathBuf {
-        self.root.join(LEDGER_DIR)
+        self.store_dir.clone()
+    }
+
+    /// The registry binding, if the store is external (PLAT-1).
+    pub fn binding(&self) -> Option<&Binding> {
+        self.binding.as_ref()
     }
 
     /// Resolve `HEAD`, `HEAD~N`, `main`, a full commit id, or a unique prefix.
@@ -629,6 +885,10 @@ impl Repo {
         let root = self.root.clone();
         let rules = IgnoreRules::load(&root)?;
         let mut ignored_by_rules = 0u64;
+        let (probe, stubs) = (self.platform.placeholder_probe, self.platform.legacy_icloud_stubs);
+        let mut ph_files: Vec<(PathBuf, fs::Metadata)> = Vec::new();
+        let mut ph_dirs: Vec<PathBuf> = Vec::new();
+        let mut ph_stubs: Vec<PathBuf> = Vec::new();
         let walker = walkdir::WalkDir::new(&root)
             .follow_links(false)
             .sort_by_file_name()
@@ -640,6 +900,16 @@ impl Repo {
                 let rel = e.path().strip_prefix(&root).unwrap_or(e.path());
                 let ignored = rules.is_ignored(rel, e.file_type().is_dir());
                 ignored_by_rules += ignored as u64;
+                // A dataless directory (PLAT-2): listing it would make the
+                // provider fetch it, so don't descend.
+                if !ignored && e.depth() > 0 && e.file_type().is_dir() {
+                    if let Ok(md) = e.metadata() {
+                        if probe(e.path(), &md) {
+                            ph_dirs.push(rel.to_path_buf());
+                            return false;
+                        }
+                    }
+                }
                 !ignored
             });
         for item in walker {
@@ -670,7 +940,19 @@ impl Repo {
             if ft.is_dir() {
                 dirs.push((rel, md));
             } else if ft.is_file() {
-                files.push((rel, md));
+                if probe(e.path(), &md) {
+                    ph_files.push((rel, md));
+                } else if let Some(target) = stubs.then(|| platform::legacy_icloud_stub_target(e.file_name())).flatten() {
+                    // `.name.icloud`: an evicted `name` on pre-File Provider iCloud.
+                    // The stub itself is iCloud bookkeeping, never recorded.
+                    let real = rel.with_file_name(target);
+                    if fs::symlink_metadata(root.join(&real)).is_err() {
+                        ph_stubs.push(real);
+                    }
+                    ignored.push(rel);
+                } else {
+                    files.push((rel, md));
+                }
             } else if ft.is_symlink() {
                 links.push((rel, md));
             } else {
@@ -761,6 +1043,44 @@ impl Repo {
             }
             skipped.push((rel, reason));
         }
+        // Cloud placeholders (PLAT-2): never opened. Recorded from the scan
+        // cache or the previous snapshot; otherwise left out of this
+        // snapshot, and restore refuses to touch them.
+        let mut placeholders: Vec<(PathBuf, PlaceholderRecord)> = Vec::new();
+        for (rel, md) in &ph_files {
+            let cached = match cached_manifest(&cache, rel, md) {
+                Some(m) if self.store.has(&m)? => Some(m),
+                _ => None,
+            };
+            let prev = carry_forward(self, rel)?;
+            let rec = platform::placeholder_decision(cached.is_some(), prev.as_ref(), false);
+            let entry = match rec {
+                PlaceholderRecord::Cached => cached.map(|m| file_entry(rel, md, m)),
+                PlaceholderRecord::PreviousVersion => prev,
+                PlaceholderRecord::NotRecorded => None,
+            };
+            if let Some(e) = entry {
+                stats.files += 1;
+                stats.bytes_total += e.size;
+                children.entry(parent_of(rel)).or_default().push(e);
+            }
+            placeholders.push((rel.clone(), rec));
+        }
+        for (rel, is_dir) in ph_stubs.iter().map(|r| (r, false)).chain(ph_dirs.iter().map(|r| (r, true))) {
+            let prev = carry_forward(self, rel)?;
+            let rec = platform::placeholder_decision(false, prev.as_ref(), is_dir);
+            if rec == PlaceholderRecord::PreviousVersion {
+                let e = prev.expect("previous entry");
+                if e.kind == EntryKind::File {
+                    stats.files += 1;
+                    stats.bytes_total += e.size;
+                }
+                children.entry(parent_of(rel)).or_default().push(e);
+            }
+            placeholders.push((rel.clone(), rec));
+        }
+        placeholders.sort_by(|a, b| a.0.cmp(&b.0));
+        stats.placeholders = placeholders.len() as u64;
         for (rel, md) in &links {
             match fs::read_link(root.join(rel)) {
                 Ok(target) => {
@@ -808,7 +1128,7 @@ impl Repo {
 
         // 4. Durability order (§6, specs/formats.md §7): objects are synced before
         //    the scan cache may point at them and before the ref may move.
-        let seen: HashSet<&[u8]> = files.iter().map(|(r, _)| r.as_os_str().as_bytes()).collect();
+        let seen: HashSet<&[u8]> = files.iter().chain(ph_files.iter()).map(|(r, _)| r.as_os_str().as_bytes()).collect();
         let removed: Vec<Vec<u8>> = cache.keys().filter(|k| !seen.contains(k.as_slice())).cloned().collect();
         let parent = self.head()?;
         let unchanged = parent.is_some() && !opts.allow_empty && prev_tree == Some(tree);
@@ -816,7 +1136,7 @@ impl Repo {
             self.store.sync()?;
             self.meta.update_scan_cache(&upserts, &removed)?;
             stats.elapsed = t0.elapsed();
-            return Ok(Snapshot { tree, commit: None, stats, skipped, ignored });
+            return Ok(Snapshot { tree, commit: None, stats, skipped, ignored, placeholders });
         }
 
         // 5. Commit, sync, then move the ref atomically.
@@ -847,7 +1167,7 @@ impl Repo {
             ),
         )?;
         stats.elapsed = t0.elapsed();
-        Ok(Snapshot { tree, commit: Some(cid), stats, skipped, ignored })
+        Ok(Snapshot { tree, commit: Some(cid), stats, skipped, ignored, placeholders })
     }
 }
 
