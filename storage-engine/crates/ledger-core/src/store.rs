@@ -635,7 +635,11 @@ impl ObjectStore {
         if (plain.len() as u64) < MIN_DELTA_CHUNK || self.has(&id)? || self.delta_depth(base)? >= MAX_DELTA_DEPTH {
             return Ok((self.put_chunk(plain, stages, frame_size)?, false));
         }
-        let base_plain = self.get_chunk(base)?;
+        let base_plain = match self.get_chunk(base) {
+            Ok(b) => b,
+            // A damaged base must not block snapshots: store this chunk whole.
+            Err(_) => return Ok((self.put_chunk(plain, stages, frame_size)?, false)),
+        };
         let (full, delta) = rayon::join(
             || frame::encode_chunk(plain, stages, frame_size),
             || frame::encode_delta_chunk(plain, base, &base_plain, stages, frame_size),

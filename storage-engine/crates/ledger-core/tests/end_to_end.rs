@@ -381,3 +381,38 @@ fn checkpoints_allow_rewinding_inside_a_session() {
     restore(&mut repo, &RestoreOptions { target: c1, paths: vec![], message: None, session: Some(st.id) }).unwrap();
     assert_eq!(capture(dir.path()), after_step1);
 }
+
+/// Real-data finding F1: a store write failure (disk full, I/O error) must
+/// abort the snapshot, not be mistaken for an unreadable source file and
+/// silently recorded as "unchanged".
+#[test]
+fn store_write_failure_aborts_snapshot_instead_of_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.txt", b"hello");
+    let mut repo = Repo::init(dir.path()).unwrap();
+    let c1 = snap(&mut repo, "one").commit.unwrap();
+
+    // Occupy every loose-object shard name with a plain file, so creating any
+    // loose object fails (ENOTDIR), even for root, like a full disk would.
+    let objects = dir.path().join(".ledger/objects");
+    let mut blockers = Vec::new();
+    for b in 0..=255u8 {
+        let p = objects.join(format!("{b:02x}"));
+        if !p.exists() {
+            fs::write(&p, b"").unwrap();
+            blockers.push(p);
+        }
+    }
+    write(dir.path(), "big.bin", &noise("big", 3 * 1024 * 1024)); // stored loose
+    let err = repo.snapshot(&SnapshotOptions::new("two", Author::human("test"))).unwrap_err();
+    assert!(format!("{err:#}").contains("object store"), "{err:#}");
+    assert_eq!(repo.head().unwrap(), Some(c1), "a failed snapshot must not move the ref");
+
+    for p in blockers {
+        fs::remove_file(p).unwrap();
+    }
+    let s = snap(&mut repo, "two");
+    assert!(s.commit.is_some());
+    assert!(repo.lookup(&s.tree, Path::new("big.bin")).unwrap().is_some());
+    verify::verify(&repo).unwrap();
+}

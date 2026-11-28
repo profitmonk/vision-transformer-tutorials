@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::BufWriter;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,7 +61,20 @@ fn write_file(repo: &Repo, e: &TreeEntry, dest: &Path) -> Result<()> {
     let manifest = e.object_id().context("file entry without manifest")?;
     let dir = dest.parent().context("destination has no parent")?;
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".ledger-restore-{}-{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
+    // Stage in `.ledger/tmp` so a restore killed midway leaves nothing in the
+    // user's folder (and nothing a snapshot would record). A rename can't
+    // cross filesystems, so if `dest` is on another mount, stage beside it.
+    let name = format!(".ledger-restore-{}-{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed));
+    let staging = repo.ledger_dir().join("tmp");
+    let same_fs = |a: &Path, b: &Path| match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => false,
+    };
+    let tmp = if fs::create_dir_all(&staging).is_ok() && same_fs(&staging, dir) {
+        staging.join(name)
+    } else {
+        dir.join(name)
+    };
     let res = (|| -> Result<()> {
         let f = fs::File::create(&tmp)?;
         let mut w = BufWriter::new(f);
@@ -164,7 +177,18 @@ fn select_changes(changes: Vec<Change>, paths: &[PathBuf]) -> Vec<Change> {
         .collect()
 }
 
+/// Remove temp files left in `.ledger/tmp` by an interrupted restore. Safe
+/// because the repository lock is held: no other restore is writing there.
+fn clear_staging(repo: &Repo) {
+    if let Ok(entries) = fs::read_dir(repo.ledger_dir().join("tmp")) {
+        for e in entries.flatten() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome> {
+    clear_staging(repo);
     let target = repo.read_commit(&opts.target)?;
     let target_tree = target.tree_id();
 

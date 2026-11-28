@@ -573,7 +573,46 @@ fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoin
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    // Read-only commands behave like other Unix tools when their output pipe
+    // closes (`ledger log | head`): exit quietly instead of panicking in
+    // `println!`. Commands that change the repository keep SIGPIPE ignored,
+    // so a closed pipe can never kill them halfway through a write.
+    let read_only = matches!(
+        cli.cmd,
+        Cmd::Status { .. }
+            | Cmd::Log { .. }
+            | Cmd::Show { .. }
+            | Cmd::Diff { .. }
+            | Cmd::Cat { .. }
+            | Cmd::Sessions
+            | Cmd::Review { .. }
+            | Cmd::Verify
+            | Cmd::Stats
+            | Cmd::Events { .. }
+    );
+    if read_only {
+        // SAFETY: restores the default disposition before any threads start.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    // `println!` panics if stdout can't be written (e.g. a full disk). By the
+    // time ledger prints, its work is done and durable, so report the failed
+    // output as an ordinary error instead of a crash with a backtrace.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.starts_with("failed printing to std") {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("ledger: error: {msg}\n").as_bytes());
+            std::process::exit(1);
+        }
+        default_hook(info);
+    }));
+    match run(cli) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ledger: error: {e:#}");

@@ -19,6 +19,24 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LEDGER_DIR: &str = ".ledger";
+
+/// Marks an error from writing to the object store (disk full, I/O error),
+/// as opposed to an error reading a source file. A source file that can't be
+/// read is skipped and keeps its previous version; a store that can't be
+/// written must abort the snapshot, or new and changed files would silently
+/// be recorded as unchanged.
+#[derive(Debug)]
+pub struct StoreWriteError;
+
+impl std::fmt::Display for StoreWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("writing to the ledger object store failed")
+    }
+}
+
+fn store_err(e: anyhow::Error) -> anyhow::Error {
+    e.context(StoreWriteError)
+}
 pub const MAIN_REF: &str = "main";
 
 /// Files modified this recently are not trusted to the scan cache ("racy git"
@@ -213,8 +231,8 @@ fn chunk_file(
             file.read_exact(&mut buf)?;
             let base_chunk = base.and_then(|b| b.chunk_at(off as i64 - origin as i64));
             let (put, delta) = match base_chunk {
-                Some(b) => store.put_chunk_delta(&buf, &stages, profile.frame_size(), b)?,
-                None => (store.put_chunk(&buf, &stages, profile.frame_size())?, false),
+                Some(b) => store.put_chunk_delta(&buf, &stages, profile.frame_size(), b).map_err(store_err)?,
+                None => (store.put_chunk(&buf, &stages, profile.frame_size()).map_err(store_err)?, false),
             };
             out.add(put, len, delta);
         }
@@ -226,10 +244,10 @@ fn chunk_file(
         let reader = BufReader::with_capacity(1 << 20, file.take(size));
         for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
             let c = c.map_err(|e| anyhow!("reading: {e}"))?;
-            out.add(store.put_chunk(&c.data, &stages, profile.frame_size())?, c.length as u64, false);
+            out.add(store.put_chunk(&c.data, &stages, profile.frame_size()).map_err(store_err)?, c.length as u64, false);
         }
     }
-    let id = write_manifest(store, out.total, profile.name(), std::mem::take(&mut out.refs))?;
+    let id = write_manifest(store, out.total, profile.name(), std::mem::take(&mut out.refs)).map_err(store_err)?;
     Ok((id, out))
 }
 
@@ -663,6 +681,11 @@ impl Repo {
                         upserts.push((rel.as_os_str().as_bytes().to_vec(), c));
                     }
                     children.entry(parent_of(&rel)).or_default().push(done.entry);
+                }
+                Err(err) if err.downcast_ref::<StoreWriteError>().is_some() => {
+                    // Abort before any ref or scan-cache update: nothing is lost,
+                    // and the error says why instead of "No changes".
+                    return Err(err.context(format!("snapshot aborted while storing {}", rel.display())));
                 }
                 Err(err) => {
                     let mut reason = format!("{err:#}");
