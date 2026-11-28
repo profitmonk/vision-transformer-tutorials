@@ -303,7 +303,7 @@ impl<'a> Pool<'a> {
                 while !stop_ticker.load(Ordering::Relaxed) {
                     status.write_file(false);
                     ticks += 1;
-                    if status.progress && ticks % 2 == 0 {
+                    if status.progress && ticks.is_multiple_of(2) {
                         eprintln!("{}", status.line());
                     }
                     for _ in 0..10 {

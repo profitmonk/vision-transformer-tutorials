@@ -57,6 +57,26 @@ Keep:  ledger accept 1
 Undo:  ledger undo 1    (or: ledger undo 1 <paths>…)
 ```
 
+## Sync between machines (push / fetch)
+
+```
+ledger remote add origin file:///mnt/nas/ledger/project     # a directory used as a bucket
+ledger remote add origin s3://my-bucket/project             # S3-compatible; AWS_ENDPOINT_URL, AWS_REGION,
+                                                            # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+ledger push                 # upload main's history, then move the remote's main (never forced)
+ledger fetch                # download into remotes/origin/main; the folder and main are untouched
+ledger pull                 # fetch, then say whether main is ahead, behind or diverged
+ledger fast-forward         # behind: move main and the folder to remotes/origin/main
+ledger restore origin/main  # diverged: take the remote's files as a new snapshot (history kept)
+ledger sync status          # per-object state of the running or last transfer
+```
+
+- The remote holds the same immutable packs, objects and outboards as the local store, plus one small ref per branch; no server is needed. Refs are updated by compare-and-swap: S3 conditional writes (`If-Match` / `If-None-Match`), or a lock plus atomic rename for `file://`. If someone else pushed first, `push` refuses and nothing is overwritten.
+- Every received object is verified before it is stored. Transfers run in parallel (`--jobs`, default 16); a failed object is retried with backoff and reported, and a rerun skips everything that already arrived.
+- `ledger gc` keeps everything `remotes/*/main` needs. Remote GC is not implemented.
+- Sync refuses folders (and `file://` remotes) that iCloud, Dropbox, OneDrive or Google Drive manage, unless `--allow-cloud-folder`.
+- Tested against a local S3 server: `testing/s3-local.sh` (moto, no cloud account).
+
 ## Using Ledger with iCloud, Dropbox, OneDrive or Google Drive
 
 Ledger is designed to sit next to your sync service without interfering with it.
@@ -68,7 +88,7 @@ Ledger is designed to sit next to your sync service without interfering with it.
 - **Restoring onto a Mac** a snapshot made on Linux: if it holds names that a Mac treats as the same (`README` and `readme`, or two Unicode spellings of `Café`), the restore stops before changing anything and lists them.
 - **Finder tags and other extended attributes** are not recorded in v1. Files a restore doesn't rewrite keep theirs; files it rewrites lose them.
 - **Spotlight** never indexes the store. **Time Machine** backs it up by default (so your history survives a lost disk); `ledger init --exclude-from-time-machine` opts out, or later `tmutil addexclusion <store>`.
-- **Don't** keep the store inside a synced folder. `ledger init --store-inside` allows it, with a warning, and Ledger then refuses to open that store on any other computer. **Don't** use Ledger's own sync (when it ships) on a folder another service syncs.
+- **Don't** keep the store inside a synced folder. `ledger init --store-inside` allows it, with a warning, and Ledger then refuses to open that store on any other computer. **Don't** use Ledger's own sync on a folder another service syncs: `push` and `fetch` refuse unless `--allow-cloud-folder`.
 - **Moved the folder?** Renaming or moving it on the same disk is detected automatically. After copying it to another disk, run `ledger attach --store <store dir>` in the new location.
 
 ## What's implemented
@@ -169,11 +189,20 @@ What this confirms:
 - **Background recompaction at zstd 19** is worth about 24% on logs and nothing on weights, so it should run only on compressible data.
 - **The delta transform** for fine-tuned checkpoints was worth building; it is now implemented.
 
+### Sync (release build; 240 MB folder: 4,000 text files plus 3 × 64 MiB random video, 200 MB stored)
+
+| Remote | First push | First fetch | Incremental push / fetch (1 new file) |
+|---|---|---|---|
+| `file://` (same disk) | 1.5 s, 140 MB/s | 1.3 s, 162 MB/s | – |
+| S3 (local moto server) | 1.7 s, 120 MB/s | 1.6 s, 135 MB/s | 0.1 s each, 4 objects |
+
+Small objects go up as two new packs, so the first push is about 30 PUTs (loose 1+ MiB chunks and their outboards) instead of 8,000. moto is a Python server; real S3 is limited by bandwidth and per-request latency instead, which the 16 parallel transfers are there to hide.
+
 ## Known gaps (honest list)
 
 - **Not implemented yet:**
   - encryption;
-  - remote backends and sync;
+  - merge (sync offers fast-forward, or restore of the remote state as a new snapshot), remote GC, and branches other than `main`;
   - the search index;
   - prolly-tree splitting for huge directories;
   - three-way merge for undo when files changed after a session;
@@ -216,7 +245,8 @@ ARCHITECTURE.md        design (v0.3)
 specs/formats.md       byte-level format spec with test vectors (frozen v1)
 crates/ledger-core     engine library: id, objects, frame, chunker, delta, store, outboard, meta,
                        repo, diff, restore, session, verify, gc, platform (sync engines,
-                       placeholders, filename rules), location (external stores, registry)
+                       placeholders, filename rules), location (external stores, registry),
+                       remote (file:// and S3 remotes, ref CAS), sync (push/fetch), transfer
 crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
@@ -228,6 +258,7 @@ Tests: `cargo test` runs 140 tests in about 45 s: unit, end-to-end, delta compre
 - `filesystem_edges.rs` and `edge_cases.rs`: awkward names, depth, hard links, sparse files, races, special files;
 - `process_safety.rs`: signals, concurrent processes, SIGKILL mid-snapshot, torn packs, unprivileged runs;
 - `cli_paths.rs`: how CLI paths resolve;
+- `sync.rs` and `sync_cli.rs`: two repositories syncing through `file://` (and S3 when `testing/s3-local.sh` runs them), interrupted push and fetch, concurrent pushes, corrupted remote objects, GC on both sides;
 - `platform.rs` and `platform_cli.rs`: external stores (two machines sharing a synced folder, moved folders), cloud placeholders, filename collisions, xattrs, conflict copies.
 
 The heavier variants are `#[ignore]`d: `cargo test -- --ignored` runs 200 model seeds and a 200k-entry directory.

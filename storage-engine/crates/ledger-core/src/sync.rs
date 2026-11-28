@@ -491,9 +491,8 @@ pub fn push(repo: &mut Repo, name: &str, remote: &Remote, opts: &SyncOptions) ->
     let mut frontier: Vec<ObjectId> = closure.chunks.iter().filter(|(_, l)| *l >= MIN_DELTA_CHUNK).map(|(id, _)| *id).collect();
     while let Some(c) = frontier.pop() {
         if let (_, Some(base)) = local.peek_chunk(&c)? {
-            if !lens.contains_key(&base) {
-                let (len, _) = local.peek_chunk(&base)?;
-                lens.insert(base, len);
+            if let std::collections::hash_map::Entry::Vacant(e) = lens.entry(base) {
+                e.insert(local.peek_chunk(&base)?.0);
                 frontier.push(base);
             }
         }

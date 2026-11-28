@@ -682,7 +682,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{remote} is already at {}.", rep.pushed.short());
             } else {
                 println!(
-                    "Pushed {} to {remote} ({} → {}): {} commit(s), {} object(s) sent in {} pack(s)/loose, {} already there, {} in {:.1}s ({:.1} MB/s).",
+                    "Pushed {} to {remote} ({} → {}): {} commit(s), {} object(s) sent ({} new pack(s) plus loose objects), {} already there, {} in {:.1}s ({:.1} MB/s).",
                     rep.pushed.short(),
                     rep.remote_before.map(|c| c.short()).unwrap_or_else(|| "empty".into()),
                     rep.pushed.short(),

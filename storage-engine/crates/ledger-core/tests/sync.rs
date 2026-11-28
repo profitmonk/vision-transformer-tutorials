@@ -55,7 +55,7 @@ fn weights(n: usize, seed: u64, nudge: Option<u64>) -> Vec<u8> {
     let mut n2 = nudge.map(Rng::new);
     let mut out = Vec::with_capacity(n * 2);
     for _ in 0..n {
-        let mut x = (0x3c00u16 ^ (r.next_u64() as u16 & 0x03ff)) as u16;
+        let mut x = 0x3c00u16 ^ (r.next_u64() as u16 & 0x03ff);
         if let Some(r2) = n2.as_mut() {
             if r2.chance(30) {
                 x ^= 1;
@@ -403,7 +403,11 @@ fn concurrent_pushes_exactly_one_wins() {
         let (mut b, rb, resb) = hb.join().unwrap();
         let wins = [resa.is_ok(), resb.is_ok()];
         assert_eq!(wins.iter().filter(|w| **w).count(), 1, "{url}: a={resa:?} b={resb:?}");
-        let (winner, loser_err) = if resa.is_ok() { (ca, resb.unwrap_err()) } else { (cb, resa.unwrap_err()) };
+        let (winner, loser_err) = match (resa, resb) {
+            (Ok(_), Err(e)) => (ca, e),
+            (Err(e), Ok(_)) => (cb, e),
+            _ => unreachable!(),
+        };
         assert!(loser_err.downcast_ref::<Diverged>().is_some(), "{loser_err:#}");
         assert!(loser_err.to_string().contains("someone else pushed"), "{loser_err:#}");
         assert_eq!(ra.refs.read("main").unwrap().unwrap().commit, winner);
