@@ -2,7 +2,7 @@
 
 A content-addressed snapshot engine. Today it does one thing for a person: **run an AI agent on a folder, see exactly what it changed, and undo it.** The same engine is designed to grow into agent workspaces and large-scale AI data (see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
 
-Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention, in-session checkpoints, delta compression for fine-tuned checkpoints and verified range reads.** Runs on Linux; should also run on macOS, which hasn't been tested yet.
+Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention, in-session checkpoints, delta compression for fine-tuned checkpoints, verified range reads and `.ledgerignore`. Tested on real data: see [`testing/RESULTS.md`](testing/RESULTS.md).** Runs on Linux; should also run on macOS, which hasn't been tested yet.
 
 ## Try it
 
@@ -76,6 +76,7 @@ Undo:  ledger undo 1    (or: ledger undo 1 <paths>…)
   - verifies the result against the target;
   - records itself as a new commit, so it can be undone.
 - **Sessions:** `run`, then `review`, then `accept` or `undo`. Undo refuses if files changed after the session ended, unless forced.
+- **`.ledgerignore`** (root file, `.gitignore` syntax, including `!` negation): matching paths are never snapshotted, and **restore and undo never write or delete them**, even when an older snapshot still contains them. Ignored means "not managed by ledger", so restoring can't overwrite a build directory or a file that became ignored later. Typical: `target/`, `node_modules/`, `.venv/`, `*.log`, and optionally `.git/`. The rules file itself is always tracked.
 - **Verified range reads (Bao outboards):** each multi-frame (large-profile) chunk gets a BLAKE3/Bao outboard at 16 KiB granularity (0.39% of the chunk). A byte range is verified against the chunk ID by reading only the frames that cover it and the outboard nodes on its path to the root. `Repo::read_file_range` maps a file offset through the manifests (including child manifests); `ledger cat --offset --length` uses it. Chunks without an outboard (doc profile, or written before outboards existed) are verified whole. GC deletes the outboards of dead chunks; `verify` rebuilds and compares every outboard.
 - **Hash-chained event log** that detects tampering, and `verify`, which re-hashes every reachable object.
 - **Packfiles:** objects under 1 MiB go into about 32 MiB immutable packs with a checksummed index. A damaged pack is reported, not fatal.
@@ -205,7 +206,7 @@ crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 105 tests in about 45 s: unit, end-to-end, delta compression, range reads, pinned format vectors, plus adversarial suites:
+Tests: `cargo test` runs 108 tests in about 45 s: unit, end-to-end, delta compression, range reads, pinned format vectors, plus adversarial suites:
 
 - `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
 - `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;

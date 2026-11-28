@@ -416,3 +416,50 @@ fn store_write_failure_aborts_snapshot_instead_of_skipping() {
     assert!(repo.lookup(&s.tree, Path::new("big.bin")).unwrap().is_some());
     verify::verify(&repo).unwrap();
 }
+
+// ---------- .ledgerignore ----------
+
+#[test]
+fn ledgerignore_excludes_paths_and_restore_never_touches_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "src/main.rs", b"fn main() {}");
+    write(root, "target/debug/app", b"binary v1");
+    write(root, "node_modules/x/index.js", b"module");
+    write(root, "logs/keep.log", b"keep");
+    write(root, "logs/drop.log", b"drop");
+    write(root, ".ledgerignore", b"target/\nnode_modules/\n*.log\n!keep.log\n");
+    let mut repo = Repo::init(root).unwrap();
+    let s1 = snap(&mut repo, "one");
+    let c1 = s1.commit.unwrap();
+    for (p, kept) in [
+        ("src/main.rs", true),
+        ("logs/keep.log", true),
+        (".ledgerignore", true),
+        ("target/debug/app", false),
+        ("node_modules/x/index.js", false),
+        ("logs/drop.log", false),
+    ] {
+        assert_eq!(repo.lookup(&s1.tree, Path::new(p)).unwrap().is_some(), kept, "{p}");
+    }
+    assert!(s1.stats.ignored_by_rules >= 3);
+
+    // Changes under ignored paths are invisible to snapshots...
+    write(root, "target/debug/app", b"binary v2");
+    assert!(snap(&mut repo, "build").commit.is_none());
+
+    // ...and restore/undo never write or delete them, even when a snapshot
+    // taken under older rules still contains them.
+    write(root, "src/main.rs", b"broken");
+    fs::write(root.join(".ledgerignore"), b"target/\nnode_modules/\n*.log\n!keep.log\nsrc/generated/\n").unwrap();
+    write(root, "src/generated/gen.rs", b"generated");
+    let out = restore(&mut repo, &RestoreOptions { target: c1, paths: vec![], message: None, session: None }).unwrap();
+    assert!(out.verified);
+    assert_eq!(fs::read(root.join("src/main.rs")).unwrap(), b"fn main() {}");
+    assert_eq!(fs::read(root.join("target/debug/app")).unwrap(), b"binary v2");
+    assert_eq!(fs::read(root.join("src/generated/gen.rs")).unwrap(), b"generated");
+    assert_eq!(fs::read(root.join("logs/drop.log")).unwrap(), b"drop");
+    // The rules file itself is restored like any file.
+    assert_eq!(fs::read(root.join(".ledgerignore")).unwrap(), b"target/\nnode_modules/\n*.log\n!keep.log\n");
+    verify::verify(&repo).unwrap();
+}

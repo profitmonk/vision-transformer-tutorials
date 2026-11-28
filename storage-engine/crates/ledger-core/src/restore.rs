@@ -7,7 +7,7 @@
 use crate::diff::{diff_trees, Change, ChangeKind};
 use crate::id::ObjectId;
 use crate::objects::{Author, EntryKind, TreeEntry};
-use crate::repo::{Repo, SnapshotOptions};
+use crate::repo::{IgnoreRules, Repo, SnapshotOptions};
 use anyhow::{bail, Context, Result};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -34,8 +34,11 @@ pub struct RestoreOutcome {
     /// The commit recording the restored state (None if nothing needed restoring).
     pub commit: Option<ObjectId>,
     pub applied: usize,
-    /// The folder now matches the target (for the selected paths).
+    /// The folder now matches the target (for the selected paths), apart
+    /// from paths excluded by `.ledgerignore`.
     pub verified: bool,
+    /// Differences left alone because `.ledgerignore` excludes those paths.
+    pub ignored: usize,
 }
 
 static TMP: AtomicU64 = AtomicU64::new(0);
@@ -211,9 +214,18 @@ pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome>
             bail!("{} is not in snapshot {} or in the folder", p.display(), opts.target.short());
         }
     }
-    let changes = select_changes(diff_trees(repo, Some(pre.tree), Some(target_tree))?, &opts.paths);
+    // Ignored paths are not managed by ledger: never write or delete them,
+    // even if the target snapshot (taken under older rules) contains them.
+    let rules = IgnoreRules::load(repo.root())?;
+    let not_ignored = |c: &Change| {
+        let dir = [&c.new, &c.old].iter().any(|e| e.as_ref().is_some_and(|e| e.kind == EntryKind::Dir));
+        !rules.is_ignored(&c.path, dir)
+    };
+    let (changes, ignored): (Vec<Change>, Vec<Change>) =
+        select_changes(diff_trees(repo, Some(pre.tree), Some(target_tree))?, &opts.paths).into_iter().partition(not_ignored);
+    let ignored = ignored.len();
     if changes.is_empty() {
-        return Ok(RestoreOutcome { checkpoint: pre.commit, commit: None, applied: 0, verified: true });
+        return Ok(RestoreOutcome { checkpoint: pre.commit, commit: None, applied: 0, verified: true, ignored });
     }
     let applied = apply_changes(repo, &changes)?;
 
@@ -233,6 +245,7 @@ pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome>
     let remaining: Vec<Change> = diff_trees(repo, Some(post.tree), Some(target_tree))?
         .into_iter()
         .filter(|c| path_selected(&opts.paths, &c.path))
+        .filter(not_ignored)
         .collect();
     let verified = remaining.is_empty();
     repo.meta.append_event(
@@ -244,5 +257,5 @@ pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome>
             post.commit.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
         ),
     )?;
-    Ok(RestoreOutcome { checkpoint: pre.commit, commit: post.commit, applied, verified })
+    Ok(RestoreOutcome { checkpoint: pre.commit, commit: post.commit, applied, verified, ignored })
 }

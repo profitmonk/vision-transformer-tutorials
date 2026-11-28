@@ -14,6 +14,7 @@ fastcdc.workspace = true
 filetime.workspace = true
 humantime.workspace = true
 libc.workspace = true
+ignore.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true

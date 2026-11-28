@@ -20,6 +20,40 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LEDGER_DIR: &str = ".ledger";
 
+/// Per-folder exclusion rules, in `.gitignore` syntax (root file only).
+pub const IGNORE_FILE: &str = ".ledgerignore";
+
+/// Paths excluded by `.ledgerignore`: never snapshotted, and never written or
+/// deleted by restore or undo. Ignored means "not managed by ledger", so a
+/// restore can't overwrite a build directory or a file that became ignored
+/// after the snapshot was taken.
+pub struct IgnoreRules(Option<ignore::gitignore::Gitignore>);
+
+impl IgnoreRules {
+    pub fn load(root: &Path) -> Result<Self> {
+        let file = root.join(IGNORE_FILE);
+        if !file.is_file() {
+            return Ok(Self(None));
+        }
+        let mut b = ignore::gitignore::GitignoreBuilder::new(root);
+        if let Some(e) = b.add(&file) {
+            bail!("{IGNORE_FILE}: {e}");
+        }
+        Ok(Self(Some(b.build().with_context(|| format!("parsing {IGNORE_FILE}"))?)))
+    }
+
+    /// `rel` is relative to the repository root. The rules file itself is
+    /// never ignored, so restoring old rules always works.
+    pub fn is_ignored(&self, rel: &Path, is_dir: bool) -> bool {
+        match &self.0 {
+            Some(g) if !rel.as_os_str().is_empty() && rel != Path::new(IGNORE_FILE) => {
+                g.matched_path_or_any_parents(rel, is_dir).is_ignore()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Marks an error from writing to the object store (disk full, I/O error),
 /// as opposed to an error reading a source file. A source file that can't be
 /// read is skipped and keeps its previous version; a store that can't be
@@ -54,6 +88,8 @@ pub struct Repo {
 
 #[derive(Default, Debug, Clone)]
 pub struct SnapshotStats {
+    /// Paths skipped by `.ledgerignore` (a skipped directory counts once).
+    pub ignored_by_rules: u64,
     pub files: u64,
     pub dirs: u64,
     pub symlinks: u64,
@@ -580,11 +616,21 @@ impl Repo {
         let mut unstatable: Vec<(PathBuf, String)> = Vec::new();
         let mut failed_dirs: HashSet<PathBuf> = HashSet::new();
         let root = self.root.clone();
+        let rules = IgnoreRules::load(&root)?;
+        let mut ignored_by_rules = 0u64;
         let walker = walkdir::WalkDir::new(&root)
             .follow_links(false)
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| !(e.depth() == 1 && e.file_name() == LEDGER_DIR));
+            .filter_entry(|e| {
+                if e.depth() == 1 && e.file_name() == LEDGER_DIR {
+                    return false;
+                }
+                let rel = e.path().strip_prefix(&root).unwrap_or(e.path());
+                let ignored = rules.is_ignored(rel, e.file_type().is_dir());
+                ignored_by_rules += ignored as u64;
+                !ignored
+            });
         for item in walker {
             let e = match item {
                 Ok(e) => e,
@@ -655,7 +701,7 @@ impl Repo {
         }
 
         // 3. Assemble trees bottom-up.
-        let mut stats = SnapshotStats::default();
+        let mut stats = SnapshotStats { ignored_by_rules, ..Default::default() };
         let mut children: HashMap<PathBuf, Vec<TreeEntry>> = HashMap::new();
         let mut upserts = Vec::new();
         let carry_forward = |this: &Repo, rel: &Path| -> Result<Option<TreeEntry>> {

@@ -81,8 +81,8 @@
       "items": [
         {
           "id": "B1",
-          "title": "No ignore rules: the repository's `.git` directory is always snapshotted.",
-          "body": "For Linux, the first snapshot uses 629 MB with `.git` and 330 MB without, because VCS packfiles neither compress nor dedup.\nCorrectness holds. After restoring a tree that includes `.git`, in all three repos: status is clean, fsck passes and HEAD is the original tag. That matters for agents that run the VCS themselves.\nA `.ledgerignore` (for `target/`, `node_modules/` and build outputs) is the obvious gap for real code folders."
+          "title": "No ignore rules: the repository's `.git` directory is always snapshotted — `.ledgerignore` now added.",
+          "body": "For Linux, the first snapshot uses 629 MB with `.git` and 330 MB without, because VCS packfiles neither compress nor dedup.\nCorrectness holds. After restoring a tree that includes `.git`, in all three repos: status is clean, fsck passes and HEAD is the original tag. That matters for agents that run the VCS themselves.\nA `.ledgerignore` (for `target/`, `node_modules/` and build outputs) is the obvious gap for real code folders.\n\n**Added after this run:** a root `.ledgerignore` (gitignore syntax) excludes paths from snapshots, and restore/undo never touch ignored paths. Adding `.git/` to it brings Linux back to the 315 MB source-only figure."
         },
         {
           "id": "B2",

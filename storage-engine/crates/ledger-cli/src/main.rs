@@ -198,6 +198,12 @@ fn print_skipped(skipped: &[(PathBuf, String)]) {
     }
 }
 
+fn print_ignored(n: usize) {
+    if n > 0 {
+        println!("{n} path(s) left untouched because .ledgerignore excludes them.");
+    }
+}
+
 fn user_name() -> String {
     std::env::var("USER").unwrap_or_else(|_| "user".into())
 }
@@ -284,6 +290,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 st.chunks_reused,
                 st.elapsed
             );
+            if st.ignored_by_rules > 0 {
+                println!("  {} path(s) excluded by .ledgerignore", st.ignored_by_rules);
+            }
             print_skipped(&s.skipped);
         }
         Cmd::Status { limit } => {
@@ -341,6 +350,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     println!("The previous state was saved as {}; `ledger restore {}` brings it back.", cp.short(), cp.short());
                 }
             }
+            print_ignored(out.ignored);
         }
         Cmd::Cat { commit, path, offset, length } => {
             let c = repo.read_commit(&repo.resolve(&commit)?)?;
@@ -401,6 +411,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     println!("The undo is itself a snapshot ({}); restore its parent to redo.", c.short());
                 }
             }
+            print_ignored(out.ignored);
         }
         Cmd::Verify => {
             let r = verify::verify(&repo)?;

@@ -123,9 +123,11 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
 
 ### Behaviour worth knowing (not bugs)
 
-- **B1. No ignore rules: the repository's `.git` directory is always snapshotted.** For Linux, the first snapshot uses 629 MB with `.git` and 330 MB without, because VCS packfiles neither compress nor dedup.
+- **B1. No ignore rules: the repository's `.git` directory is always snapshotted — `.ledgerignore` now added.** For Linux, the first snapshot uses 629 MB with `.git` and 330 MB without, because VCS packfiles neither compress nor dedup.
   Correctness holds. After restoring a tree that includes `.git`, in all three repos: status is clean, fsck passes and HEAD is the original tag. That matters for agents that run the VCS themselves.
   A `.ledgerignore` (for `target/`, `node_modules/` and build outputs) is the obvious gap for real code folders.
+  
+  **Added after this run:** a root `.ledgerignore` (gitignore syntax) excludes paths from snapshots, and restore/undo never touch ignored paths. Adding `.git/` to it brings Linux back to the 315 MB source-only figure.
 
 - **B2. Fine-tunes do not dedup (expected; the reference for `delta`). (baseline, before delta; superseded by P1)** Qwen2.5-0.5B-Instruct on top of the base stores 707 MB, against 712 MB for the base alone: ratio 1.41× versus 1.40×. The result is the same side by side or overwritten in place. SmolLM2-360M matches at 1.40×. Re-run `models-qwen` and `models-smollm` once `delta` lands; `TEST_PLAN.md` §4 has the pass criteria. The 147 chunks reported as reused when the fine-tune is added are the byte-identical tokenizer, vocab and merges files (doc profile, 64 KiB chunks). No tensor in the two Qwen safetensors files is byte-identical; this was checked tensor by tensor.
 
