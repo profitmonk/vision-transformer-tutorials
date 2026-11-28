@@ -83,6 +83,24 @@ fn index_and_keyword_search_with_lines_and_snippets() {
     assert!(find(&repo, &db, "NEAR(x y) * ^", o()).is_empty());
 }
 
+/// With the store outside the folder (PLAT-1), the index lives with the
+/// store, never in the user's folder.
+#[test]
+fn index_lives_in_an_external_store() {
+    use ledger_core::repo::{InitOptions, StorePlacement};
+    let d = tempfile::tempdir().unwrap();
+    let (folder, store, data) = (d.path().join("f"), d.path().join("store"), d.path().join("data"));
+    write(&folder, "a.txt", "external store armadillo\n");
+    let opts = InitOptions { placement: StorePlacement::External(Some(store.clone())), data_dir: Some(data), sync: Some(None) };
+    let (mut repo, _) = Repo::init_with(&folder, &opts).unwrap();
+    snap(&mut repo);
+    let mut db = open_db(&repo);
+    run_index(&repo, &mut db);
+    assert!(index_path(&repo).starts_with(store.canonicalize().unwrap()));
+    assert!(!folder.join(".ledger").exists());
+    assert_eq!(find(&repo, &db, "armadillo", SearchOptions { mode: Mode::Keyword, ..Default::default() }).len(), 1);
+}
+
 #[test]
 fn int8_and_binary_vectors_agree_on_the_best_match() {
     let (_d, repo) = fixture();

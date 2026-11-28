@@ -31,6 +31,8 @@ This document states what the system must guarantee, in numbered, testable requi
 |---|---|
 | **Folder** | The directory tree a repository protects (its root contains `.ledger/`). |
 | **Managed path** | A path under the folder that is not `.ledger/` at the root and is not excluded by `.ledgerignore`. |
+| **External store** | A store kept outside the folder, found through the per-machine registry (`specs/formats.md` §10). The folder then contains no Ledger files. |
+| **Placeholder** | A file or directory whose content a cloud provider has evicted (macOS `SF_DATALESS`, or a pre-Sonoma `.name.icloud` stub). Reading it would download it. |
 | **Store** | The content-addressed object store (packs, loose objects, outboards) under `.ledger/objects`. |
 | **Object** | A chunk, manifest, tree or commit, named by its ID (`specs/formats.md` §1). |
 | **Durable** | Survives power loss: written and fsynced, including the containing directory. |
@@ -99,7 +101,7 @@ It does **not** cover a malicious user with write access to `meta.db` (§15, L-4
 | RES-7 | Undo of session S MUST refuse, unless forced, if any selected path changed after S ended. | T `session_undo_after_rm_rf`; R `agent-session-kubernetes` | ✅ |
 | RES-8 | After a restore completes or crashes, no restore temporary files may remain under managed paths. | T (planned); A (`.ledger/tmp` staging) | 🟡 |
 | RES-9 | Restoring a path present in neither the target nor the folder MUST be an error. | T `restore_of_unknown_path_is_an_error` | ✅ |
-| RES-10 | On a case-insensitive or Unicode-normalising filesystem, a restore whose target contains two names that collide (case folding, NFC/NFD) MUST fail before writing anything, naming the colliding paths. | ⏳ | ⏳ |
+| RES-10 | On a case-insensitive or Unicode-normalising filesystem, a restore whose target contains two names that collide (case folding, NFC/NFD) MUST fail before writing anything, naming the colliding paths. | T `case_collisions_fail_before_any_write_on_a_case_insensitive_fs` (simulated APFS rules), `partial_restore_colliding_with_an_existing_file_is_refused`, `case_only_rename_is_not_a_collision`, `real_probe_on_linux_has_no_false_positives`, unit `collisions_by_rules`, `probe_on_this_filesystem`. The runtime probe has not yet run on APFS. | ✅ |
 
 ## 6. Sessions (SES)
 
@@ -153,17 +155,17 @@ These requirements exist because Ledger will run on folders that other software 
 
 | ID | Requirement | Why | Status |
 |---|---|---|---|
-| PLAT-1 | The store (`.ledger/`) MUST NOT live inside a folder synced by another engine (iCloud Drive, Desktop & Documents in iCloud, Dropbox, OneDrive, Google Drive, `~/Library/CloudStorage/*`, `~/Library/Mobile Documents/*`) unless the user explicitly overrides. Ledger MUST support keeping the store **outside** the protected folder. | iCloud would upload gigabytes of pack files. SQLite databases synced by iCloud are known to corrupt. Conflict copies ("meta 2.db") would break the store. | ⏳ |
-| PLAT-2 | A snapshot MUST NOT trigger download ("hydration") of cloud placeholder files (macOS `SF_DATALESS`, Windows cloud files). Such files MUST be recorded from their previous version, or as metadata-only, and reported. They MUST NOT be read, recorded as deleted, or restored over. | Reading an evicted file forces iCloud to download it, which can fill the disk and is slow. Treating it as deleted would make undo delete the user's cloud copy. | ⏳ |
-| PLAT-3 | A provider evicting and re-downloading a file (metadata changes, identical content) MUST NOT appear as a content change. | It would cause spurious review noise and needless rehashing. | 🟡 (diff is content-based; MtimeOnly is hidden) |
-| PLAT-4 | Ledger sync (§13) MUST refuse to sync a folder that another sync engine also manages, unless the user overrides. | Two sync engines on one folder form a write loop: Ledger restores, iCloud uploads, the other device downloads, Ledger's watcher snapshots… Conflict copies multiply. | ⏳ |
-| PLAT-5 | In a provider-managed folder, conflict copies created by the provider (e.g. `report 2.docx`) MUST be reported as ordinary new files. Ledger MUST NOT merge, rename or delete them on its own. | Ledger must never decide a sync conflict for the user. | 🟡 (A: current behaviour; T planned) |
+| PLAT-1 | The store (`.ledger/`) MUST NOT live inside a folder synced by another engine (iCloud Drive, Desktop & Documents in iCloud, Dropbox, OneDrive, Google Drive, `~/Library/CloudStorage/*`, `~/Library/Mobile Documents/*`) unless the user explicitly overrides. Ledger MUST support keeping the store **outside** the protected folder. | iCloud would upload gigabytes of pack files. SQLite databases synced by iCloud are known to corrupt. Conflict copies ("meta 2.db") would break the store. | ✅ T `synced_folder_gets_external_store_and_nothing_in_the_folder`, `two_machines_sharing_one_synced_folder_never_share_a_store`, `store_inside_a_synced_folder_is_refused_on_another_machine`, `moved_folder_is_found_again_and_copied_folder_can_attach`, `bad_external_store_locations_are_refused`, CLI `init_in_a_synced_folder_keeps_the_store_outside`, `store_inside_override_warns_and_explicit_store_works`; unit `classifies_macos_sync_locations` (macOS paths via the pure classifier; not yet run on a Mac) |
+| PLAT-2 | A snapshot MUST NOT trigger download ("hydration") of cloud placeholder files (macOS `SF_DATALESS`, Windows cloud files). Such files MUST be recorded from their previous version, or as metadata-only, and reported. They MUST NOT be read, recorded as deleted, or restored over. | Reading an evicted file forces iCloud to download it, which can fill the disk and is slow. Treating it as deleted would make undo delete the user's cloud copy. | 🟡 Decision and restore guard: T `placeholders_are_never_read_and_never_recorded_as_deleted`, `restore_refuses_to_touch_placeholders_unless_confirmed`, `deleting_a_folder_with_an_unrecorded_placeholder_is_refused`, `dataless_directories_are_not_entered`, `legacy_icloud_stubs_stand_for_the_evicted_file`, unit `placeholder_decisions`, `dataless_flag` (placeholders simulated on Linux). The real `st_flags & SF_DATALESS` probe is compiled for macOS but not yet run on one. Windows cloud files: not applicable yet. |
+| PLAT-3 | A provider evicting and re-downloading a file (metadata changes, identical content) MUST NOT appear as a content change. | It would cause spurious review noise and needless rehashing. | 🟡 T `placeholders_are_never_read_and_never_recorded_as_deleted` (simulated eviction makes no commit); diff is content-based, MtimeOnly is hidden. Real providers not yet tested. |
+| PLAT-4 | Ledger sync (§13) MUST refuse to sync a folder that another sync engine also manages, unless the user overrides. | Two sync engines on one folder form a write loop: Ledger restores, iCloud uploads, the other device downloads, Ledger's watcher snapshots… Conflict copies multiply. | ⏳ The detector is `platform::sync_engine_for` (canonical; used by PLAT-1). Enforcement belongs to sync (§13). |
+| PLAT-5 | In a provider-managed folder, conflict copies created by the provider (e.g. `report 2.docx`) MUST be reported as ordinary new files. Ledger MUST NOT merge, rename or delete them on its own. | Ledger must never decide a sync conflict for the user. | ✅ T `conflict_copies_are_ordinary_files_with_an_informational_hint`, unit `conflict_copy_names`. `status`, `review` and the end of `run` label likely conflict copies; nothing is merged, renamed or deleted. |
 | PLAT-6 | Encryption keys stored in the OS keychain MUST be non-synchronizable by default (`kSecAttrSynchronizable = false`). iCloud Keychain sync is opt-in only. | Otherwise keys silently spread to every device on the Apple ID. | ⏳ |
-| PLAT-7 | The store MUST be excluded from OS indexing (Spotlight `.metadata_never_index`; Windows Search equivalent). Inclusion in OS backup (Time Machine) MUST be a documented user choice. | Spotlight indexing packs wastes CPU and could expose unencrypted content to system search. | ⏳ |
-| PLAT-8 | (= RES-10) Name collisions under case folding or Unicode normalisation MUST be detected before a restore writes anything. | Restoring a Linux snapshot onto APFS could otherwise silently overwrite one file with another. | ⏳ |
-| PLAT-9 | v1 does not record extended attributes, ACLs or resource forks. Restore MUST NOT remove extended attributes from files it doesn't rewrite. This limitation MUST be documented to users. | Avoids silently dropping Finder tags or quarantine flags on untouched files. | 🟡 (A) |
-| PLAT-10 | Changes made by a sync provider during a session are attributed to the session (L-2). Review SHOULD mark changes to files the provider reports as downloading or downloaded. | Otherwise iCloud's downloads look like the agent's work. | ⏳ |
-| PLAT-11 | The file watcher used for checkpoints MUST NOT read files, and MUST tolerate event storms from providers, by debouncing. | Watching must not hydrate files or melt the CPU during a big iCloud sync. | 🟡 (watcher reads nothing; debounce 2 s / 10 s max) |
+| PLAT-7 | The store MUST be excluded from OS indexing (Spotlight `.metadata_never_index`; Windows Search equivalent). Inclusion in OS backup (Time Machine) MUST be a documented user choice. | Spotlight indexing packs wastes CPU and could expose unencrypted content to system search. | 🟡 Every store gets `.metadata_never_index` (T `synced_folder_gets_external_store_and_nothing_in_the_folder`, CLI `plain_folders_keep_the_in_folder_store`; older stores get it on open, T `unsynced_folder_keeps_in_folder_store_and_old_repos_still_open`). Time Machine: backed up by default; `ledger init --exclude-from-time-machine` opts out (`tmutil addexclusion`; not yet run on a Mac). Documented in README. Windows Search: not applicable yet. |
+| PLAT-8 | (= RES-10) Name collisions under case folding or Unicode normalisation MUST be detected before a restore writes anything. | Restoring a Linux snapshot onto APFS could otherwise silently overwrite one file with another. | ✅ See RES-10. |
+| PLAT-9 | v1 does not record extended attributes, ACLs or resource forks. Restore MUST NOT remove extended attributes from files it doesn't rewrite. This limitation MUST be documented to users. | Avoids silently dropping Finder tags or quarantine flags on untouched files. | ✅ T `restore_keeps_xattrs_on_files_it_does_not_rewrite` (untouched, chmod-only and mtime-only files keep `user.*` xattrs; rewritten files don't, as documented in README). |
+| PLAT-10 | Changes made by a sync provider during a session are attributed to the session (L-2). Review SHOULD mark changes to files the provider reports as downloading or downloaded. | Otherwise iCloud's downloads look like the agent's work. | ⏳ Placeholders are listed after every snapshot, `status` and session end (PLAT-2); marking provider downloads in review is not implemented. |
+| PLAT-11 | The file watcher used for checkpoints MUST NOT read files, and MUST tolerate event storms from providers, by debouncing. | Watching must not hydrate files or melt the CPU during a big iCloud sync. | 🟡 A: the watcher callback inspects only event paths; `notify` uses inotify (Linux) and FSEvents (macOS), which open no files; checkpoints debounce 2 s / 10 s max. No automated test. |
 
 ## 12. Encryption (ENC)
 
@@ -192,7 +194,7 @@ All planned; the design is in `ARCHITECTURE.md` §11.
 | SYNC-5 | One failing object MUST NOT block others. Failures are retried with backoff and reported with a reason. | ⏳ |
 | SYNC-6 | Sync MUST NOT modify a working folder. Applying remote state to a folder is an explicit restore or checkout, with all RES guarantees. | ⏳ |
 | SYNC-7 | The state of every in-flight object (queued, transferring, retrying with reason, failed with reason, done) MUST be observable. | ⏳ |
-| SYNC-8 | (= PLAT-4) Refuse to sync folders managed by another sync engine. | ⏳ |
+| SYNC-8 | (= PLAT-4) Refuse to sync folders managed by another sync engine. Use `platform::sync_engine_for`. | ⏳ |
 
 ## 14. Search (SRCH)
 
@@ -205,7 +207,7 @@ Implemented in `crates/ledger-index` (`ledger index`, `ledger search`); the desi
 | SRCH-3 | Results MUST refer only to retained commits. GC MUST remove index entries for content that is no longer live. | T `gc_prune_removes_dead_content_and_pruned_commits_are_refused`; `ledger gc` prunes the index after every non-dry run | ✅ |
 | SRCH-4 | Search scoped to a commit ("as of C") MUST return only files present in C. | T `time_travel_finds_deleted_file_only_as_of_earlier_commit` (keyword and semantic); R (Linux v6.11 → v6.12, `ARCHITECTURE.md` §10) | ✅ |
 | SRCH-5 | Ignored paths MUST NOT be indexed. Encrypted repositories MUST store the index encrypted, and MUST NOT send it to a remote in plaintext. | T `ignored_paths_are_never_indexed_or_returned`, `encrypted_repository_is_refused`. Ignored paths: done (also hides files snapshotted before a rule was added). Encryption: indexing and search *refuse* on an encrypted repository; an encrypted index is not implemented, and sync must exclude `index.db` | 🟡 |
-| SRCH-6 | Indexing MUST NOT hydrate cloud placeholder files (PLAT-2). | T `indexing_reads_the_store_not_the_working_folder`; A: `ledger_index::content` reads only by manifest id from the object store, never a working-folder path | ✅ |
+| SRCH-6 | Indexing MUST NOT hydrate cloud placeholder files (PLAT-2). | T `indexing_reads_the_store_not_the_working_folder`; A: `ledger_index::content` reads only by manifest id from the object store, never a working-folder path, so the placeholder predicate (`platform::is_dataless`) is never needed; any future extractor that touches the folder MUST check it first | ✅ |
 
 ---
 
@@ -220,6 +222,11 @@ Implemented in `crates/ledger-index` (`ledger index`, `ledger search`); the desi
 | L-5 | Scan cost is linear in file count. At 1M files a no-change re-snapshot takes about 8–11 s, with about 1.4 KB of RAM per file. |
 | L-6 | Power-loss durability (DUR-1, DUR-7) is verified by design review and SIGKILL tests only. A true power-loss test needs a VM-level harness. |
 | L-7 | Hard links are stored and restored as independent files. Sparse files are restored dense. |
+| L-8 | A cloud placeholder with no earlier version in history is not in the snapshot (it can't be read without downloading it). Ledger can't bring it back; restore refuses to replace or delete it unless `--overwrite-cloud-placeholders` is given, and then it is gone for good if the provider also loses it. A placeholder recorded from its previous version may be stale if another device changed it before eviction. |
+| L-9 | v1 records no xattrs, ACLs or resource forks (PLAT-9). Files restore rewrites lose them (Finder tags, quarantine flags); files it doesn't rewrite keep them. |
+| L-10 | Whether iCloud "Desktop & Documents" is on is a heuristic (an entry for Desktop/Documents in iCloud Drive). If it can't be confirmed, `~/Desktop` and `~/Documents` count as possibly synced, so their stores go outside the folder. `LEDGER_ICLOUD_DESKTOP_DOCUMENTS=0/1` overrides. |
+| L-11 | The filename-rules probe (RES-10) checks one directory, the store's `tmp` or the folder root. A different filesystem mounted inside the folder, or ext4 per-directory case folding, is not probed separately; a created name that the filesystem resolves to a different existing entry is still caught by a direct lookup. |
+| L-12 | An externally stored folder that moves to another volume (or is copied) is not found automatically: `ledger attach --store <dir>` rebinds it. Detection of moves uses `st_dev`/`st_ino`, which a reboot can change for some volumes. |
 
 ## 16. Formal verification plan
 
@@ -241,16 +248,16 @@ Every model states the requirement IDs it checks. A model counterexample is a bu
 | INT | 5 | 4 | 1 | 0 |
 | DUR | 7 | 3 | 4 | 0 |
 | SNAP | 8 | 8 | 0 | 0 |
-| RES | 10 | 6 | 3 | 1 |
+| RES | 10 | 7 | 3 | 0 |
 | SES | 5 | 4 | 1 | 0 |
 | GC | 5 | 3 | 2 | 0 |
 | CON | 2 | 1 | 1 | 0 |
 | ROB | 4 | 2 | 2 | 0 |
 | EFF | 3 | 3 | 0 | 0 |
-| PLAT | 11 | 0 | 4 | 7 |
+| PLAT | 11 | 4 | 4 | 3 |
 | ENC | 7 | 0 | 0 | 7 |
 | SYNC | 8 | 0 | 0 | 8 |
 | SRCH | 6 | 5 | 1 | 0 |
-| **Total** | **81** | **39** | **19** | **23** |
+| **Total** | **81** | **44** | **19** | **18** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.

@@ -280,14 +280,15 @@ pub fn after_gc(repo: &Repo) {
 /// `--index` on snapshot/run: start `ledger index` as a separate background
 /// process once the snapshot is committed. Its outcome never affects the
 /// snapshot or this command's exit status (SRCH-2); output goes to
-/// `.ledger/index.log`.
-pub fn spawn_background_index(root: &Path) {
+/// `index.log` in the store directory.
+pub fn spawn_background_index(repo: &Repo) {
+    let log_path = repo.ledger_dir().join("index.log");
     let res = (|| -> Result<()> {
         let exe = std::env::current_exe()?;
-        let log = std::fs::File::create(root.join(ledger_core::repo::LEDGER_DIR).join("index.log"))?;
+        let log = std::fs::File::create(&log_path)?;
         Command::new(exe)
             .arg("-C")
-            .arg(root)
+            .arg(repo.root())
             .args(["index", "--quiet"])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -296,7 +297,7 @@ pub fn spawn_background_index(root: &Path) {
         Ok(())
     })();
     match res {
-        Ok(()) => eprintln!("ledger: indexing in the background (log: .ledger/index.log)"),
+        Ok(()) => eprintln!("ledger: indexing in the background (log: {})", log_path.display()),
         Err(e) => eprintln!("ledger: could not start background indexing: {e:#}"),
     }
 }

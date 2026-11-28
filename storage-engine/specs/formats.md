@@ -171,10 +171,14 @@ Stored frames under **1 MiB** are packed. Larger frames are stored loose (§5). 
 ## 5. Repository layout (local backend)
 
 ```
-<folder>/.ledger/
+<folder>/.ledger/     (or an external store directory, §10)
   FORMAT              "1\n"
   lock                exclusive advisory lock held by any process using the repository
   meta.db             SQLite: refs, events, scan_cache, sessions, settings (e.g. horizon)
+  .metadata_never_index   empty; tells Spotlight not to index the store (PLAT-7)
+  MACHINE             optional: id of the only machine allowed to open this store (§10)
+  BINDING             external stores only: copy of the registry entry (§10)
+  tmp/                restore staging and the filename-rules probe; emptied by restore
   objects/packs/<64 hex chars>.pack            packed small objects (§4)
   objects/<hh>/<62 hex chars>.<prefix>         loose large objects
   objects/<hh>/<62 hex chars>.c.obao           Bao outboard of a multi-frame chunk (§9)
@@ -253,3 +257,43 @@ A wrong `raw_len` only changes the assumed tree shape. It cannot make forged byt
 **Verification by `verify`:** rebuild the outboard from the chunk's plaintext and compare it byte for byte (this also checks that its root is the chunk ID).
 
 **GC:** an outboard is live exactly when its chunk is live. GC deletes the outboards of unmarked chunks, subject to the same grace period as objects.
+
+## 10. Store location: in-folder or external (PLAT-1)
+
+Added in v1 without a version bump: the store's *contents* (§5) are unchanged; only where it lives and how it is found are new. Repositories made before this have an in-folder store and no `MACHINE` file, and open as before. Rationale: `ARCHITECTURE.md` §6.1.
+
+**Per-machine data directory** (`D`), never inside a synced folder:
+
+| Platform | `D` |
+|---|---|
+| any | `$LEDGER_DATA_DIR` if set and non-empty |
+| macOS | `$HOME/Library/Application Support/Ledger` |
+| other | `$XDG_DATA_HOME/ledger`, else `$HOME/.local/share/ledger` |
+
+```
+D/
+  machine-id              32 lowercase hex chars + "\n": random, created once
+  registry.lock           advisory lock serialising registry writes
+  repos/<repo-id>.binding one registry entry per external store
+  stores/<repo-id>/       default location of an external store (layout §5)
+```
+
+**Binding file** (registry entry, and the store's `BINDING` copy). UTF-8 text, `\n`-terminated lines, `key SP value`; the value runs to the end of the line. Paths are absolute and must be valid UTF-8 without line breaks (writers refuse others).
+
+```
+ledger-binding 1
+repo-id <32 hex>                  random at init; names the store
+folder <absolute canonical path>  the protected folder on this machine
+folder-id <st_dev>:<st_ino>       decimal; the folder's identity at bind time
+store <absolute canonical path>   the store directory
+machine <32 hex>                  machine-id of the machine that made it
+```
+
+- The first line must be exactly `ledger-binding 1`. Unknown keys are ignored; missing required keys or a malformed `repo-id` make the entry invalid, and invalid entries are skipped.
+- Written by temp file, fsync, rename, directory fsync; the store's `BINDING` before the registry entry. An init that crashes before the registry entry leaves an orphan store directory, never a half-registered repository.
+
+**Finding a repository** from a start directory: walk up its ancestors. At each one, an in-folder `.ledger/` directory or exactly one registry entry whose `folder` equals it is the repository (the nearest wins); both, or several entries, is an error. If no ancestor matches, an entry whose `folder-id` equals an ancestor's `(st_dev, st_ino)` while its recorded `folder` no longer has that identity is taken to be the same folder, moved or renamed: its `folder` is updated (an event `moved` is logged). Opening an external store also requires its `BINDING` to name the same `repo-id`.
+
+**`MACHINE`** (in the store, 32 hex + `\n`): if present, the store opens only on the machine whose `D/machine-id` matches. Written for every external store, and for an in-folder store created inside a synced folder. Not written for ordinary in-folder stores, which stay portable (e.g. on a USB disk).
+
+**Pointer files are deliberately not used.** Nothing is written into the protected folder for an external store, so nothing Ledger-specific is ever synced between machines.

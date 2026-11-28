@@ -560,6 +560,7 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror",
+ "unicode-normalization",
  "walkdir",
  "zstd",
 ]

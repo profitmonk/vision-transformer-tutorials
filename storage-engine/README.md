@@ -11,7 +11,7 @@ cargo build --release
 alias ledger=$PWD/target/release/ledger
 
 cd ~/some-folder
-ledger init                                  # start protecting this folder
+ledger init                                  # start protecting this folder (store goes outside it if iCloud/Dropbox/… sync it)
 ledger run --name "tidy receipts" -- claude  # run any command as a session
 ledger review 1                              # what did it change?
 ledger undo 1                                # put everything back (verified)
@@ -45,7 +45,7 @@ ledger search "lighthouse meeting" --as-of HEAD~3   # as the folder was then
 ledger search "config parsing" --session 4 --type rs  # only files session 4 changed
 ```
 
-Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`. Run `ledger --help` for the full list.
+Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`, `attach`. Run `ledger --help` for the full list.
 
 Read part of a big file from a snapshot, verified against its hashes without reading the rest:
 
@@ -66,6 +66,20 @@ Example session review:
 Keep:  ledger accept 1
 Undo:  ledger undo 1    (or: ledger undo 1 <paths>…)
 ```
+
+## Using Ledger with iCloud, Dropbox, OneDrive or Google Drive
+
+Ledger is designed to sit next to your sync service without interfering with it.
+
+- **Just run `ledger init`.** If the folder is in iCloud Drive (including Desktop & Documents), Dropbox, OneDrive, Google Drive or Box, Ledger says so and keeps its store **outside the folder**, in `~/Library/Application Support/Ledger/` (on Linux `~/.local/share/ledger/`). Nothing is added to your folder, so nothing of Ledger's is ever uploaded or synced. `ledger stats` shows where the store is.
+- **Two Macs, one iCloud folder:** run `ledger init` on each Mac. Each keeps its own history on its own disk. Edits made on the other Mac show up as ordinary changes when they arrive. Undo on one Mac changes the files, and iCloud delivers those changes to the other Mac like any edit.
+- **Files that are "in the cloud" only** (iCloud's "Optimise Mac Storage", Dropbox/OneDrive online-only files) are never opened by Ledger, so a snapshot never downloads them. Ledger records the last version it saw; a file it has never seen downloaded isn't recorded until you download it. Ledger never treats such a file as deleted, and a restore that would replace or delete one stops and lists them. Download them first (Finder: *Download Now*), or pass `--overwrite-cloud-placeholders` if you really mean it.
+- **Conflict copies** your sync service makes (`report 2.docx`, `report (conflicted copy …).docx`) are shown as ordinary new files, with a hint that they look like conflict copies. Ledger never merges or deletes them; compare them and keep what you want.
+- **Restoring onto a Mac** a snapshot made on Linux: if it holds names that a Mac treats as the same (`README` and `readme`, or two Unicode spellings of `Café`), the restore stops before changing anything and lists them.
+- **Finder tags and other extended attributes** are not recorded in v1. Files a restore doesn't rewrite keep theirs; files it rewrites lose them.
+- **Spotlight** never indexes the store. **Time Machine** backs it up by default (so your history survives a lost disk); `ledger init --exclude-from-time-machine` opts out, or later `tmutil addexclusion <store>`.
+- **Don't** keep the store inside a synced folder. `ledger init --store-inside` allows it, with a warning, and Ledger then refuses to open that store on any other computer. **Don't** use Ledger's own sync (when it ships) on a folder another service syncs.
+- **Moved the folder?** Renaming or moving it on the same disk is detected automatically. After copying it to another disk, run `ledger attach --store <store dir>` in the new location.
 
 ## What's implemented
 
@@ -202,13 +216,13 @@ What this confirms:
   - **Hard links** are not preserved: each name is stored as its own file, and restore writes separate files. No content is lost, and restoring one name never writes through to another.
   - **Sparse files** restore with their holes written out as zeros.
   - **FIFOs, sockets and devices** are not recorded, and restore leaves them alone.
-  - **Not recorded:** ownership, xattrs/ACLs and directory mtimes. File mtimes outside 1677–2262 are clamped, because v1 stores i64 nanoseconds.
+  - **Not recorded:** ownership, xattrs/ACLs and directory mtimes. Restore keeps the xattrs of files it doesn't rewrite; rewritten files lose them. File mtimes outside 1677–2262 are clamped, because v1 stores i64 nanoseconds.
   - **Nested `.ledger`:** a `.ledger` in a subfolder (a nested repository) is protected as ordinary data, so deleting that subfolder can be undone with its history. Only the top-level `.ledger` is excluded. Restoring over a nested repository while another ledger process is using it is not coordinated with that repository's lock.
   - **Consistency while files change:** a file overwritten in place without changing its size or timestamp tick while it is being read can be recorded with mixed content, since there is no filesystem snapshot. It stays outside the scan cache and is re-read by the next snapshot. Files that are appended to, replaced or deleted during a snapshot are retried, or keep their previous version.
 - **Restore and symlinks:** restore replaces a symlinked parent with the recorded directory before writing into it, for partial restores too. But if a parent is swapped for a symlink *during* a restore, after its safety checkpoint, restore doesn't re-check it.
 - **Racy-timestamp safety:** files written less than 2 s before a snapshot are re-read on the next snapshot instead of trusted to the cache. That's correct, but it shows up as extra rehashing right after bulk writes.
 - **Platforms:**
-  - Linux has been tested; macOS should build, but hasn't been run. The Mac app and the FSEvents watcher need a Mac.
+  - Linux has been tested; macOS type-checks (`cargo check --target aarch64-apple-darwin`) but hasn't been run. The Mac app, the FSEvents watcher, the `SF_DATALESS` probe and the APFS filename probe need a Mac; their decision logic is tested on Linux through simulation hooks.
   - Root ignores permissions, so the permission-denied tests drop to `nobody` with `setpriv` (`crates/ledger-cli/tests/process_safety.rs`). The older in-process unreadable-file test is still skipped as root.
 - **Attribution:** changes are attributed by session boundary. Anything that changes the folder during `ledger run` is attributed to that session, including your own edits.
 
@@ -218,18 +232,20 @@ What this confirms:
 ARCHITECTURE.md        design (v0.3)
 specs/formats.md       byte-level format spec with test vectors (frozen v1)
 crates/ledger-core     engine library: id, objects, frame, chunker, delta, store, outboard, meta,
-                       repo, diff, restore, session, verify, gc
+                       repo, diff, restore, session, verify, gc, platform (sync engines,
+                       placeholders, filename rules), location (external stores, registry)
 crates/ledger-index    search: extraction, chunking, FTS5, static embeddings, hybrid ranking
 crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 108 tests in about 45 s: unit, end-to-end, delta compression, range reads, pinned format vectors, plus adversarial suites:
+Tests: `cargo test` runs 140 tests in about 45 s: unit, end-to-end, delta compression, range reads, pinned format vectors, plus adversarial suites:
 
 - `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
 - `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;
 - `filesystem_edges.rs` and `edge_cases.rs`: awkward names, depth, hard links, sparse files, races, special files;
 - `process_safety.rs`: signals, concurrent processes, SIGKILL mid-snapshot, torn packs, unprivileged runs;
-- `cli_paths.rs`: how CLI paths resolve.
+- `cli_paths.rs`: how CLI paths resolve;
+- `platform.rs` and `platform_cli.rs`: external stores (two machines sharing a synced folder, moved folders), cloud placeholders, filename collisions, xattrs, conflict copies.
 
 The heavier variants are `#[ignore]`d: `cargo test -- --ignored` runs 200 model seeds and a 200k-entry directory.

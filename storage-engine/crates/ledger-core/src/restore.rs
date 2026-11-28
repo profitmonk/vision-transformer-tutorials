@@ -7,6 +7,7 @@
 use crate::diff::{diff_trees, Change, ChangeKind};
 use crate::id::ObjectId;
 use crate::objects::{Author, EntryKind, TreeEntry};
+use crate::platform::{self, NameRules, PlaceholderRecord};
 use crate::repo::{IgnoreRules, Repo, SnapshotOptions};
 use crate::store::ObjectStore;
 use anyhow::{bail, Context, Result};
@@ -204,6 +205,85 @@ fn clear_staging(repo: &Repo) {
     }
 }
 
+/// Refused before anything is written (PLAT-2, RES-10/PLAT-8).
+#[derive(Debug)]
+pub enum RestoreRefusal {
+    /// The restore would write, delete or replace cloud placeholders.
+    Placeholders(Vec<PathBuf>),
+    /// Target names collide on the destination filesystem.
+    NameCollisions(Vec<String>),
+}
+
+impl std::fmt::Display for RestoreRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |f: &mut std::fmt::Formatter<'_>, items: Vec<String>| -> std::fmt::Result {
+            for i in items.iter().take(20) {
+                write!(f, "\n  {i}")?;
+            }
+            if items.len() > 20 {
+                write!(f, "\n  … {} more", items.len() - 20)?;
+            }
+            Ok(())
+        };
+        match self {
+            RestoreRefusal::Placeholders(p) => {
+                write!(
+                    f,
+                    "cannot restore safely: {} change(s) would overwrite or delete cloud files that are not downloaded \
+                     on this computer (iCloud/Dropbox/OneDrive placeholders). Nothing was changed. Download them first \
+                     (Finder: \"Download Now\") and retry, or pass --overwrite-cloud-placeholders to replace them anyway \
+                     (a placeholder never recorded by Ledger cannot be brought back by Ledger):",
+                    p.len()
+                )?;
+                list(f, p.iter().map(|p| p.display().to_string()).collect())
+            }
+            RestoreRefusal::NameCollisions(c) => {
+                write!(
+                    f,
+                    "cannot restore: {} name collision(s) on this filesystem, which treats names differing only in \
+                     letter case or Unicode form as the same file. Restoring would overwrite one file with another. \
+                     Nothing was changed. Rename one of each pair in a copy, or restore to a case-sensitive volume:",
+                    c.len()
+                )?;
+                list(f, c.clone())
+            }
+        }
+    }
+}
+
+impl std::error::Error for RestoreRefusal {}
+
+/// Checks run after the checkpoint and before the first write.
+fn check_platform_safety(repo: &Repo, pre_tree: &ObjectId, placeholders: &[(PathBuf, PlaceholderRecord)], changes: &[Change]) -> Result<()> {
+    if !repo.platform.allow_placeholder_overwrite && !placeholders.is_empty() {
+        let ph: Vec<PathBuf> = placeholders.iter().map(|(p, _)| p.clone()).collect();
+        let hit: Vec<PathBuf> = platform::placeholder_conflicts(changes, &ph).into_iter().map(Path::to_path_buf).collect();
+        if !hit.is_empty() {
+            return Err(RestoreRefusal::Placeholders(hit).into());
+        }
+    }
+    let rules = match repo.platform.name_rules {
+        Some(r) => r,
+        None => destination_name_rules(repo)?,
+    };
+    let collisions = platform::restore_collisions(repo, pre_tree, changes, rules)?;
+    if !collisions.is_empty() {
+        return Err(RestoreRefusal::NameCollisions(collisions).into());
+    }
+    Ok(())
+}
+
+/// Probe how the folder's filesystem compares names: in the store's `tmp`
+/// if that is on the same filesystem as the folder, else in the folder root
+/// (a hidden file, removed at once).
+fn destination_name_rules(repo: &Repo) -> Result<NameRules> {
+    let staging = repo.ledger_dir().join("tmp");
+    let _ = fs::create_dir_all(&staging);
+    let same = matches!((fs::metadata(&staging), fs::metadata(repo.root())), (Ok(a), Ok(b)) if a.dev() == b.dev());
+    let dir = if same { staging } else { repo.root().to_path_buf() };
+    platform::probe_name_rules(&dir).with_context(|| format!("probing filename rules in {}", dir.display()))
+}
+
 pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome> {
     clear_staging(repo);
     let target = repo.read_commit(&opts.target)?;
@@ -241,6 +321,7 @@ pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome>
     if changes.is_empty() {
         return Ok(RestoreOutcome { checkpoint: pre.commit, commit: None, applied: 0, verified: true, ignored });
     }
+    check_platform_safety(repo, &pre.tree, &pre.placeholders, &changes)?;
     let applied = apply_changes(repo, &changes)?;
 
     let scope = if opts.paths.is_empty() {
