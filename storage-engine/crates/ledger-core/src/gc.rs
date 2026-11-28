@@ -16,7 +16,7 @@ use crate::meta::SessionStatus;
 use crate::objects::EntryKind;
 use crate::repo::Repo;
 use crate::store::MIN_DELTA_CHUNK;
-use crate::verify::retained_commits;
+use crate::verify::retained_commits_from;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
@@ -61,8 +61,13 @@ fn age(t: Option<SystemTime>) -> Duration {
 
 /// Every object reachable from retained commits.
 pub fn mark(repo: &Repo) -> Result<HashSet<ObjectId>> {
+    mark_with_horizon(repo, repo.horizon()?)
+}
+
+/// [`mark`], as if the horizon were `horizon`.
+fn mark_with_horizon(repo: &Repo, horizon: Option<ObjectId>) -> Result<HashSet<ObjectId>> {
     let mut live = HashSet::new();
-    for cid in retained_commits(repo)? {
+    for cid in retained_commits_from(repo, horizon)? {
         live.insert(cid);
         let mut trees = vec![repo.read_commit(&cid)?.tree_id()];
         while let Some(t) = trees.pop() {
@@ -162,19 +167,10 @@ pub fn gc(repo: &mut Repo, opts: &GcOptions) -> Result<GcReport> {
         r.commits_kept = repo.log(None, usize::MAX)?.len();
     }
 
-    // 2. Mark (with the new horizon, even in a dry run).
-    let live = if opts.dry_run && r.new_horizon.is_some() {
-        // Temporarily evaluate with the proposed horizon, then put the old one back.
-        repo.meta.set_setting("horizon", &r.new_horizon.unwrap().to_string())?;
-        let live = mark(repo);
-        match old_horizon {
-            Some(h) => repo.meta.set_setting("horizon", &h.to_string())?,
-            None => repo.meta.set_setting("horizon", "")?,
-        }
-        live?
-    } else {
-        mark(repo)?
-    };
+    // 2. Mark (with the new horizon, even in a dry run). A dry run must not
+    //    store the proposed horizon, not even transiently: a crash would make
+    //    its pruning permanent (formal/tla/Gc.tla, GC-3).
+    let live = mark_with_horizon(repo, r.new_horizon.or(old_horizon))?;
     r.live_objects = live.len();
 
     // Sessions whose start was pruned can no longer be undone.
@@ -185,6 +181,24 @@ pub fn gc(repo: &mut Repo, opts: &GcOptions) -> Result<GcReport> {
             if !opts.dry_run {
                 repo.meta.set_session_status(s.id, SessionStatus::Expired)?;
             }
+        }
+    }
+
+    // Scan-cache entries may name manifests no retained commit uses (written by
+    // `status` probes, or by a snapshot that crashed before moving the ref).
+    // A snapshot trusts a cached manifest that is present without checking its
+    // chunks, so drop such entries (durably) before deleting anything: the
+    // manifest's pack may survive while its chunks go (formal/tla/Gc.tla, DUR-2).
+    if !opts.dry_run {
+        let stale: Vec<Vec<u8>> = repo
+            .meta
+            .load_scan_cache()?
+            .into_iter()
+            .filter(|(_, e)| !live.contains(&ObjectId::new(Kind::Manifest, e.manifest)))
+            .map(|(path, _)| path)
+            .collect();
+        if !stale.is_empty() {
+            repo.meta.update_scan_cache(&[], &stale)?;
         }
     }
 
@@ -222,7 +236,10 @@ pub fn gc(repo: &mut Repo, opts: &GcOptions) -> Result<GcReport> {
             r.packs_deleted += 1;
             r.bytes_freed += p.size;
             to_delete.push(p.key.clone());
-        } else if (live_bytes as f64) < opts.compact_below * p.size as f64 {
+        } else if live_entries.len() < p.entries.len() && (live_bytes as f64) < opts.compact_below * p.size as f64 {
+            // (A pack with no garbage is never compacted: rewriting it frees
+            // nothing, and a compacted pack would come out byte-identical, under
+            // the same key, which the loop below would then delete.)
             r.packs_compacted += 1;
             r.objects_moved += live_entries.len();
             r.bytes_freed += p.size - live_bytes;
@@ -237,6 +254,10 @@ pub fn gc(repo: &mut Repo, opts: &GcOptions) -> Result<GcReport> {
         // The compacted copies must be durable before any old pack goes away.
         repo.store.sync()?;
         for key in &to_delete {
+            // Never delete the only stored copy of a live object.
+            if repo.store.pack_holds_only_copy(key, &live) {
+                continue;
+            }
             repo.store.delete_pack(key)?;
         }
         repo.meta.append_event(

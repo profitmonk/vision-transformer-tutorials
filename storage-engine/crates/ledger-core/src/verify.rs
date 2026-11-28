@@ -27,7 +27,11 @@ pub struct VerifyReport {
 /// Retained commits: every ref (including remote-tracking refs) back to the
 /// retention horizon (§13) or a shallow commit (sync).
 pub(crate) fn retained_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
-    let horizon = repo.horizon()?;
+    retained_commits_from(repo, repo.horizon()?)
+}
+
+/// [`retained_commits`], as if the horizon were `horizon`.
+pub(crate) fn retained_commits_from(repo: &Repo, horizon: Option<ObjectId>) -> Result<Vec<ObjectId>> {
     let shallow = repo.shallow()?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();

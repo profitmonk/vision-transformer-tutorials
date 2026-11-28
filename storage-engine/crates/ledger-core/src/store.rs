@@ -63,6 +63,11 @@ pub trait Backend: Send + Sync {
 pub struct LocalBackend {
     root: PathBuf,
     unsynced: Mutex<Vec<PathBuf>>,
+    /// Directories holding objects this process found already stored and
+    /// relies on (dedup, pack index). Another process may have renamed them
+    /// into place without syncing (it was killed first), so the next sync
+    /// fsyncs these directories too (formal/tla/Snapshot.tla, DUR-1).
+    reused_dirs: Mutex<HashSet<PathBuf>>,
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -71,11 +76,34 @@ impl LocalBackend {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Self { root, unsynced: Mutex::new(Vec::new()) })
+        Ok(Self { root, unsynced: Mutex::new(Vec::new()), reused_dirs: Mutex::new(HashSet::new()) })
     }
 
     fn path(&self, key: &str) -> PathBuf {
         self.root.join(key)
+    }
+
+    fn note_reused(&self, path: &Path) {
+        if let Some(d) = path.parent() {
+            self.reused_dirs.lock().unwrap().insert(d.to_path_buf());
+        }
+    }
+
+    /// The files and directories the next [`Backend::sync`] must fsync
+    /// (files first, then directories). Taking the plan resets it.
+    fn take_sync_plan(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let paths = std::mem::take(&mut *self.unsynced.lock().unwrap());
+        let mut dirs: HashSet<PathBuf> = std::mem::take(&mut *self.reused_dirs.lock().unwrap());
+        dirs.extend(paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)));
+        // Directories are created on demand, so each one's own entry in its
+        // parent must be durable too, up to the store root.
+        let below_root: Vec<PathBuf> = dirs.iter().filter(|d| **d != self.root).cloned().collect();
+        for d in below_root {
+            dirs.extend(d.ancestors().skip(1).take_while(|a| a.starts_with(&self.root)).map(Path::to_path_buf));
+        }
+        let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+        dirs.sort();
+        (paths, dirs)
     }
 }
 
@@ -83,6 +111,7 @@ impl Backend for LocalBackend {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<bool> {
         let path = self.path(key);
         if path.exists() {
+            self.note_reused(&path);
             return Ok(false);
         }
         let dir = path.parent().expect("object keys have a directory");
@@ -114,7 +143,12 @@ impl Backend for LocalBackend {
     }
 
     fn exists(&self, key: &str) -> Result<bool> {
-        Ok(self.path(key).exists())
+        let path = self.path(key);
+        let found = path.exists();
+        if found {
+            self.note_reused(&path);
+        }
+        Ok(found)
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
@@ -122,6 +156,8 @@ impl Backend for LocalBackend {
         if !base.exists() {
             return Ok(vec![]);
         }
+        // Listing is how packs are found at open; their index is then trusted.
+        self.reused_dirs.lock().unwrap().insert(base.clone());
         let mut out = Vec::new();
         for e in walkdir::WalkDir::new(&base) {
             let e = e?;
@@ -143,15 +179,11 @@ impl Backend for LocalBackend {
     }
 
     fn sync(&self) -> Result<()> {
-        let paths = std::mem::take(&mut *self.unsynced.lock().unwrap());
-        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        let (paths, dirs) = self.take_sync_plan();
         for p in &paths {
             // A file deleted since (by GC) needs no sync.
             if let Ok(f) = fs::File::open(p) {
                 f.sync_all().with_context(|| format!("syncing {}", p.display()))?;
-            }
-            if let Some(d) = p.parent() {
-                dirs.insert(d.to_path_buf());
             }
         }
         for d in dirs {
@@ -557,6 +589,14 @@ impl ObjectStore {
         self.index.write().unwrap().retain(|_, loc| loc.pack != key);
         self.packs.write().unwrap().remove(key);
         self.backend.delete(key)
+    }
+
+    /// Whether pack `key` holds an object of `live` that the index locates
+    /// nowhere else. GC checks this before deleting a pack it compacted.
+    pub fn pack_holds_only_copy(&self, key: &str, live: &HashSet<ObjectId>) -> bool {
+        let Some(info) = self.packs.read().unwrap().get(key).cloned() else { return false };
+        let index = self.index.read().unwrap();
+        info.entries.iter().any(|(id, _, _)| live.contains(id) && index.get(id).is_none_or(|loc| loc.pack == key))
     }
 
     pub fn delete_loose(&self, id: &ObjectId) -> Result<()> {
@@ -1233,6 +1273,38 @@ mod tests {
         raw[n - 1] ^= 1;
         fs::write(&p, raw).unwrap();
         assert!(s.get_chunk(&ids[1]).is_err());
+    }
+
+    /// Found by the snapshot model (formal/tla/Snapshot.tla, flags OrigReuse
+    /// and OrigNoRootSync). An object that an earlier process renamed into
+    /// place but never synced (it was killed first) is visible, so `has()`
+    /// and `put` dedup against it; unless this process's sync fsyncs its
+    /// directory, a ref can move onto a commit whose objects a later power
+    /// loss removes. Likewise, a directory created on demand needs its own
+    /// entry in the store root synced.
+    #[test]
+    fn sync_covers_reused_objects_and_new_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        {
+            // Earlier process: writes, then dies before syncing.
+            let a = LocalBackend::new(&root).unwrap();
+            assert!(a.put("ab/obj.c", b"x").unwrap());
+            assert!(a.put("packs/p.pack", b"y").unwrap());
+        }
+        let b = LocalBackend::new(&root).unwrap();
+        assert!(b.exists("ab/obj.c").unwrap());
+        assert_eq!(b.list("packs").unwrap().len(), 1);
+        assert!(!b.put("ab/obj.c", b"x").unwrap());
+        let (_, dirs) = b.take_sync_plan();
+        for d in [root.join("ab"), root.join("packs"), root.clone()] {
+            assert!(dirs.contains(&d), "sync would not fsync {} (plan: {dirs:?})", d.display());
+        }
+        // A fresh write into a new directory also syncs the store root.
+        assert!(b.put("cd/new.c", b"z").unwrap());
+        let (files, dirs) = b.take_sync_plan();
+        assert_eq!(files, vec![root.join("cd/new.c")]);
+        assert_eq!(dirs, vec![root.clone(), root.join("cd")]);
     }
 
     #[test]
