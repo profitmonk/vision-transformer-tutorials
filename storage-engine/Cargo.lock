@@ -448,6 +448,7 @@ dependencies = [
  "fastcdc",
  "filetime",
  "humantime",
+ "libc",
  "rayon",
  "rusqlite",
  "tempfile",
