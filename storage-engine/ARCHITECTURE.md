@@ -129,7 +129,7 @@ frames           each = [transforms → entropy codec](plaintext slice)
 
 - The **pipeline is a list, not a single codec byte**, so new transforms (§5.4) never need a format change.
 - **Per-frame encryption**, not per-chunk, so encrypted data still supports random access.
-- The Bao outboard (§3.1) is stored alongside as `<chunk_id>.obao`.
+- The Bao outboard (§3.1) is stored alongside as `<loose key of the chunk>.obao` (`specs/formats.md` §9). The prototype does **not** set the `has_outboard` flag: frames are immutable, so chunks written before outboards could never carry it, and readers must probe for the outboard anyway. The outboard's presence is the only signal, and a missing one only costs speed (the reader verifies the whole chunk).
 - Compression is skipped (`pipeline = []`) when a sample of the chunk shows it would save less than about 5%: already-compressed video, JPEG, zip.
 
 ### 4.2 Manifest
@@ -522,7 +522,7 @@ v1 **does** include: the local store, snapshot, checkpoints, sessions, diff with
 4. **Large files edited in place** (e.g. SQLite databases inside watched folders): snapshot them consistently or flag them as unsafe?
 5. **MCP proxy:** is recording each tool call worth the setup cost for users, or is the session boundary enough?
 6. **Licensing:** open-source the core engine (trust, adoption) and charge for the app and hosted service?
-7. **Bao granularity:** 1 KiB blocks (about 6% overhead, finest verification) or 16 KiB groups (about 0.4% overhead)? Lean: 16 KiB for the large profile, no outboard for the doc profile (whole-chunk reads).
+7. ~~**Bao granularity**~~: decided, 16 KiB groups (0.39% overhead) for multi-frame (large-profile) chunks, no outboard for single-frame chunks. Verification cost is small next to frame decoding (README benchmarks), so finer granularity would buy nothing.
 8. **Large-profile frame size:** 256 KiB is the proposal. It needs benchmarking against real data-loader access patterns (M6), but the frame table makes it a per-chunk choice, so it isn't a lock-in.
 9. **Delta compression for checkpoints:** how to pick the base automatically (same tensor names and shapes in the previous commit?), and when a delta isn't worth it.
 10. **Transparency log:** run our own (Trillian/Tessera-style) or anchor into a public one such as Sigstore Rekor?
@@ -566,6 +566,7 @@ Measured on a 4-core Linux VM with synthetic data; details are in `README.md`.
 | zstd 19 gains 24% on logs and nothing on weights | The background recompactor should target compressible data only, chosen from the observed ratio |
 | Domain-prefixed chunk IDs would break Bao range verification | Chunk IDs are plain BLAKE3 (§3.1) |
 | Session attribution by time window also catches the user's own edits during a run | Expected (§8.1). An MCP proxy or process attribution would sharpen it |
+| Verified 64 KiB random reads with 16 KiB Bao groups run at the same rate as unverified ones (decoding a 256 KiB frame dominates), and 16–18× faster than verifying the whole chunk; outboards cost 0.39% of space and no measurable write time | Keep 16 KiB groups. Frame size (§17 q8), not hashing, is the lever for random-read throughput |
 
 **Revised next steps (status):**
 1. ~~Packfiles~~: done. 100k files now use about 100 MB on disk instead of 823 MB, and the first snapshot is 2× faster.
@@ -573,5 +574,5 @@ Measured on a 4-core Linux VM with synthetic data; details are in `README.md`.
 3. ~~GC and retention~~: done. Age cutoff with a minimum to keep, protection for sessions under review, and compaction that writes before it deletes.
 4. ~~Checkpoints during sessions~~: done. Triggered by file events, with a polling fallback.
 5. The `delta` transform: **next**.
-6. Bao outboards.
+6. ~~Bao outboards~~: done. Verified range reads (store, `Repo::read_file_range`, `ledger cat --offset --length`), GC and `verify` support, pinned format vector.
 7. Then remote backends (M4).

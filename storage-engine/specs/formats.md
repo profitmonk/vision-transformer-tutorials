@@ -87,7 +87,7 @@ Chunks **and** structured objects are stored in this frame. Structured objects u
 |---|---|---|
 | 0 | 4 | magic `"LGC2"` |
 | 4 | 1 | version = 1 |
-| 5 | 1 | flags: bit0 encrypted (must be 0 in v1), bit1 has Bao outboard, other bits 0 |
+| 5 | 1 | flags: bit0 encrypted (must be 0 in v1), bit1 reserved for "has Bao outboard" (v1 writers leave it 0; see §9), other bits 0 |
 | 6 | 2 | reserved = 0 |
 | 8 | 4 | `frame_size`: plaintext bytes per frame |
 | 12 | 8 | `raw_len`: total plaintext bytes |
@@ -143,6 +143,7 @@ Stored frames under **1 MiB** are packed. Larger frames are stored loose (§5). 
   meta.db             SQLite: refs, events, scan_cache, sessions, settings (e.g. horizon)
   objects/packs/<64 hex chars>.pack            packed small objects (§4)
   objects/<hh>/<62 hex chars>.<prefix>         loose large objects
+  objects/<hh>/<62 hex chars>.c.obao           Bao outboard of a multi-frame chunk (§9)
 ```
 
 - `hh` is the first two hex characters of the hash.
@@ -177,5 +178,40 @@ Retention never rewrites commits. The oldest retained commit (the *horizon*) is 
 | Tree {hello.txt, file, 0644, 5, manifest above, mtime 1.7e18} ID | `t_xdnsjckxnka6kxz3vxkvwjwztae5s5v3tbeohmed7dj44iwmqo3q` |
 | Commit {tree above, no parents, human alice, "2026-01-01T00:00:00.000Z", "first"} ID | `k_sb27nz4njzqbuonjuxtxn7oxqqgvnvsdc5mngveo2uof75vie4ra` |
 | Frame of `b"hello"`, requested `[zstd(3)]` (dropped: too small) | `4c474332 01 00 0000 05000000 0500000000000000 0100 80 01000000 0000000000000000 05000000 68656c6c6f` |
+| Outboard (§9) of the 40,000 bytes `i mod 251` (chunk `c_ztjswrkeujgfb67pwje6ccupz3ocnytzjr46xcsevudddpyh6u7q`) | 144 bytes: header `4c474f31 01 04 0000 409c000000000000`, then 2 nodes: root's children `1e03bf36…f343d857 ‖ 083663d9…93d5045b`, then the left child's children `5384f9b3…29749ab1 ‖ f406632e…32cf949d` |
 
 The full hex for every vector is in `tests/format_vectors.rs`.
+
+## 9. Bao outboards (verified range reads)
+
+Added in v1 without a version bump: older repositories simply have no outboards, and readers fall back to full-chunk verification. Rationale: `ARCHITECTURE.md` §3.1.
+
+An outboard holds the interior nodes of a chunk's BLAKE3 tree, so a reader can verify any byte range against the chunk ID without hashing the rest of the chunk.
+
+**Key:** the chunk's loose key (§5) plus `.obao`: `<hh>/<62 hex chars>.c.obao`. It is not an object: it has no ID of its own, is not in pack indexes, and its key never parses as an object key (the suffix after the last `.` is not a one-letter kind prefix). It is stored loose whether the chunk is loose or packed.
+
+**Which chunks have one (writer policy):** chunks stored with more than one frame, i.e. large-profile chunks over 256 KiB. The outboard is written before its chunk. The frame flag bit1 is **not** set (frames are immutable, so chunks written before outboards can never carry it); a reader learns whether an outboard exists by fetching it. All integers little-endian.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `"LGO1"` |
+| 4 | 1 | version = 1 |
+| 5 | 1 | `group_log`: leaves are 2^`group_log` BLAKE3 chunks (1 KiB each). v1: **4** (16 KiB); readers reject other values |
+| 6 | 2 | reserved = 0 |
+| 8 | 8 | `raw_len`: plaintext length of the chunk; must equal the frame's `raw_len` |
+| 16 | 64 × (G − 1) | parent nodes, where G = max(1, ceil(`raw_len` / 16 KiB)) |
+
+**Tree.** The standard BLAKE3 tree, cut off at 16 KiB groups. A subtree of length L > 16 KiB has a left child of `left_subtree_len(L)` bytes (the largest power-of-two number of 1 KiB chunks that is less than L) and a right child of the rest; a subtree of ≤ 16 KiB is a leaf. Each parent node is `left_cv ‖ right_cv` (32 + 32 bytes). Nodes are in **pre-order**: a node, then its left subtree, then its right subtree, so node 0 is the root's children. The body is byte-identical to a `bao-tree` pre-order outboard with block size 4.
+
+**Verifying `[start, end)`:**
+1. Round out to group boundaries: `gs = ⌊start / 16 KiB⌋ · 16 KiB`, `ge = min(raw_len, ⌈end / 16 KiB⌉ · 16 KiB)`.
+2. Fetch the frames (§3) covering `[gs, ge)` and the parent nodes of every subtree that overlaps it (one root-to-leaf path per end, plus everything between).
+3. Walk from the root. At a parent node, `merge(left_cv, right_cv)` must equal the expected value: the chunk hash at the root (BLAKE3 root flag), else the chaining value from the parent above. Descend only into children that overlap `[gs, ge)`.
+4. At a leaf, the chaining value of its bytes, hashed as a non-root subtree at its input offset, must equal the expected value. (If `raw_len` ≤ 16 KiB the leaf is the root and its bytes must hash to the chunk ID.)
+5. Any mismatch, a bad header, or a `raw_len` that differs from the frame's is an integrity error. A missing outboard is not an error: verify the whole chunk instead.
+
+A wrong `raw_len` only changes the assumed tree shape. It cannot make forged bytes pass, because every leaf is hashed at its input offset and every node is checked up to the root.
+
+**Verification by `verify`:** rebuild the outboard from the chunk's plaintext and compare it byte for byte (this also checks that its root is the chunk ID).
+
+**GC:** an outboard is live exactly when its chunk is live. GC deletes the outboards of unmarked chunks, subject to the same grace period as objects.

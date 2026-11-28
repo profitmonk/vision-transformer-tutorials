@@ -401,14 +401,14 @@ impl ObjectStore {
     }
 
     pub fn put_chunk(&self, plain: &[u8], stages: &[Stage], frame_size: Option<u32>) -> Result<PutChunk> {
-        let id = ObjectId::for_chunk(plain);
+        let (id, outboard) = chunk_id_and_outboard(plain, frame_size);
         if self.has(&id)? {
             return Ok(PutChunk { id, new: false, stored_len: 0 });
         }
         let enc = frame::encode_chunk(plain, stages, frame_size)?;
-        if wants_outboard(plain.len(), frame_size) {
+        if let Some(ob) = outboard {
             // Before the chunk, so a stored multi-frame chunk always has one.
-            self.put_outboard(&id, plain)?;
+            self.backend.put(&outboard_key(&id), &ob)?;
         }
         let new = self.put_encoded(id, &enc, false)?;
         Ok(PutChunk { id, new, stored_len: if new { enc.len() as u64 } else { 0 } })
@@ -431,7 +431,7 @@ impl ObjectStore {
         let h = self.read_header(&at, id)?;
         let end = range_end(&h, start, len)?;
         let (base, buf) = self.decode_frames(&at, id, &h, start, end)?;
-        Ok(buf[(start - base) as usize..(end - base) as usize].to_vec())
+        Ok(trim(buf, base, start, end))
     }
 
     /// Store a structured object (manifest, tree, commit) zstd-compressed.
@@ -539,6 +539,26 @@ fn wants_outboard(len: usize, frame_size: Option<u32>) -> bool {
     frame_size.is_some_and(|fs| len > fs as usize)
 }
 
+/// A chunk's ID, plus its outboard if it gets one. Building the outboard
+/// computes the standard BLAKE3 root anyway (tested against `blake3::hash`),
+/// so those chunks are hashed once, not twice.
+fn chunk_id_and_outboard(plain: &[u8], frame_size: Option<u32>) -> (ObjectId, Option<Vec<u8>>) {
+    if wants_outboard(plain.len(), frame_size) {
+        let (root, ob) = outboard::build(plain);
+        (ObjectId::new(Kind::Chunk, root), Some(ob))
+    } else {
+        (ObjectId::for_chunk(plain), None)
+    }
+}
+
+/// Cut decoded frames (starting at plaintext offset `base`) down to
+/// `[start, end)` in place, without another allocation.
+fn trim(mut buf: Vec<u8>, base: u64, start: u64, end: u64) -> Vec<u8> {
+    buf.truncate((end - base) as usize);
+    buf.drain(..(start - base) as usize);
+    buf
+}
+
 fn range_end(h: &ChunkHeader, start: u64, len: u64) -> Result<u64> {
     start.checked_add(len).filter(|&e| e <= h.raw_len).ok_or_else(|| anyhow!("range out of bounds"))
 }
@@ -564,13 +584,6 @@ pub enum OutboardCheck {
 }
 
 impl ObjectStore {
-    fn put_outboard(&self, id: &ObjectId, plain: &[u8]) -> Result<()> {
-        let (root, ob) = outboard::build(plain);
-        debug_assert_eq!(&root, id.hash());
-        self.backend.put(&outboard_key(id), &ob)?;
-        Ok(())
-    }
-
     fn locate(&self, id: &ObjectId) -> Location {
         {
             let p = self.pending.lock().unwrap();
@@ -688,7 +701,7 @@ impl ObjectStore {
         let (base, buf) = self.decode_frames(&at, id, &h, gs, ge)?;
         outboard::verify_range(id.hash(), h.raw_len, &nodes, gs, &buf[(gs - base) as usize..(ge - base) as usize])
             .with_context(|| format!("verifying {id}"))?;
-        Ok(buf[(start - base) as usize..(end - base) as usize].to_vec())
+        Ok(trim(buf, base, start, end))
     }
 
     /// Fully verify a chunk, and its outboard if it has one (rebuilt from the
