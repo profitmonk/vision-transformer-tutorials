@@ -64,6 +64,35 @@ pub fn finish(repo: &mut Repo, id: u64, agent: &str) -> Result<Finished> {
     Ok(Finished { end, changes, files_before, skipped: snap.skipped })
 }
 
+/// Take a checkpoint snapshot during a running session (§8.1). Returns the new
+/// commit, or None if nothing changed since the last snapshot.
+pub fn checkpoint(repo: &mut Repo, id: u64, agent: &str) -> Result<Option<ObjectId>> {
+    let s = repo.meta.session(id)?.ok_or_else(|| anyhow!("no session {id}"))?;
+    let mut opts = SnapshotOptions::new(format!("checkpoint: {}", s.name), Author::agent(agent));
+    opts.session = Some(id);
+    let snap = repo.snapshot(&opts)?;
+    if let Some(c) = snap.commit {
+        repo.meta.append_event("session-checkpoint", &format!("session={id} commit={c}"))?;
+    }
+    Ok(snap.commit)
+}
+
+/// Commits recorded during a session (checkpoints and end), oldest first.
+pub fn session_commits(repo: &Repo, id: u64) -> Result<Vec<(ObjectId, crate::objects::Commit)>> {
+    let s = repo.meta.session(id)?.ok_or_else(|| anyhow!("no session {id}"))?;
+    let mut out = Vec::new();
+    for (cid, c) in repo.log(s.end, usize::MAX)? {
+        if cid == s.start {
+            break;
+        }
+        if c.session == Some(id) {
+            out.push((cid, c));
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// Changes made during a finished session, plus the file count before it.
 pub fn review(repo: &Repo, id: u64) -> Result<(Vec<Change>, u64)> {
     let s = repo.meta.session(id)?.ok_or_else(|| anyhow!("no session {id}"))?;
@@ -91,6 +120,9 @@ pub fn accept(repo: &mut Repo, id: u64) -> Result<()> {
 pub fn undo(repo: &mut Repo, id: u64, paths: Vec<PathBuf>, force: bool) -> Result<RestoreOutcome> {
     let s = repo.meta.session(id)?.ok_or_else(|| anyhow!("no session {id}"))?;
     let end = s.end.ok_or_else(|| anyhow!("session {id} is still running"))?;
+    if s.status == SessionStatus::Expired {
+        bail!("session {id} expired: its starting snapshot was pruned by `ledger gc`");
+    }
     if !force {
         let probe = repo.snapshot(&SnapshotOptions::probe())?;
         let end_tree = repo.read_commit(&end)?.tree_id();

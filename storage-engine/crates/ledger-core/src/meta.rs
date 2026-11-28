@@ -36,6 +36,8 @@ pub enum SessionStatus {
     Accepted,
     Undone,
     PartiallyUndone,
+    /// Its starting snapshot was pruned by GC; it can no longer be undone.
+    Expired,
 }
 
 impl SessionStatus {
@@ -46,6 +48,7 @@ impl SessionStatus {
             SessionStatus::Accepted => "accepted",
             SessionStatus::Undone => "undone",
             SessionStatus::PartiallyUndone => "partially-undone",
+            SessionStatus::Expired => "expired",
         }
     }
 
@@ -56,6 +59,7 @@ impl SessionStatus {
             "accepted" => SessionStatus::Accepted,
             "undone" => SessionStatus::Undone,
             "partially-undone" => SessionStatus::PartiallyUndone,
+            "expired" => SessionStatus::Expired,
             _ => bail!("unknown session status {s}"),
         })
     }
@@ -98,6 +102,8 @@ impl Meta {
              CREATE TABLE IF NOT EXISTS scan_cache (
                  path BLOB PRIMARY KEY, ino INTEGER, size INTEGER, mtime_ns INTEGER,
                  ctime_ns INTEGER, mode INTEGER, manifest BLOB);
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS sessions (
                  id INTEGER PRIMARY KEY, name TEXT, command TEXT, start_commit TEXT NOT NULL,
                  end_commit TEXT, status TEXT NOT NULL, started TEXT NOT NULL, ended TEXT);",
@@ -141,6 +147,21 @@ impl Meta {
             Ok((n, ObjectId::parse(&c)?))
         })
         .collect()
+    }
+
+    // ----- settings -----
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     // ----- event log -----

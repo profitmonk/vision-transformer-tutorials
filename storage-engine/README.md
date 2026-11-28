@@ -2,7 +2,7 @@
 
 A content-addressed snapshot engine. Today it does one thing for a person: **run an AI agent on a folder, see exactly what it changed, and undo it.** The same engine is designed to grow into agent workspaces and large-scale AI data (see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
 
-Status: **M0 (format spec) and M1/M2 (core, CLI, sessions) prototype**, running on Linux, and in principle on macOS, which hasn't been tested yet.
+Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention and in-session checkpoints.** Runs on Linux; should also run on macOS, which hasn't been tested yet.
 
 ## Try it
 
@@ -19,7 +19,23 @@ ledger undo 1 receipts/                      # …or only some paths
 ledger accept 1                              # …or keep the changes
 ```
 
-Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `restore`, `cat`, `sessions`, `verify`, `stats`, `events`. Run `ledger --help` for the full list.
+While a session runs, Ledger watches the folder and takes a **checkpoint** once files have been quiet for 2 s (at most every 10 s while busy). You can then rewind to the moment before an agent's mistake instead of all the way to the start:
+
+```sh
+ledger review 1             # lists the checkpoints
+ledger restore k_hmce4prr   # keep the good steps, drop the bad one
+```
+
+Housekeeping:
+
+```sh
+ledger gc                           # delete unreferenced data, keep all history
+ledger gc --keep-days 30            # also prune snapshots older than 30 days
+ledger gc --keep-days 30 --dry-run  # show what would go
+ledger end 3                        # close a session left running (e.g. after Ctrl-C)
+```
+
+Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`. Run `ledger --help` for the full list.
 
 Example session review:
 
@@ -54,6 +70,15 @@ Undo:  ledger undo 1    (or: ledger undo 1 <paths>…)
   - records itself as a new commit, so it can be undone.
 - **Sessions:** `run`, then `review`, then `accept` or `undo`. Undo refuses if files changed after the session ended, unless forced.
 - **Hash-chained event log** that detects tampering, and `verify`, which re-hashes every reachable object.
+- **Packfiles:** objects under 1 MiB go into about 32 MiB immutable packs with a checksummed index. A damaged pack is reported, not fatal.
+- **Durable writes:** objects are fsynced before the scan cache or a ref can point at them. An exclusive repository lock prevents two processes writing at once.
+- **GC and retention:**
+  - prune snapshots older than N days, always keeping the newest K;
+  - never prune a session still under review;
+  - delete unreferenced loose objects and empty packs;
+  - compact packs that are less than half live (the new pack is written and synced before the old one is deleted);
+  - `--dry-run` shows what would be removed.
+- **Checkpoints during a session:** triggered by file-change events (inotify on Linux, FSEvents on macOS via `notify`), falling back to polling every 30 s. The lock is released while the agent runs, so other `ledger` commands still work.
 
 ## Benchmarks (this cloud VM: 4 cores, Linux, release build)
 
@@ -67,6 +92,17 @@ Synthetic data from [`bench/gen.py`](bench/gen.py). Real data will differ.
 | First snapshot, 1 GB (video, logs, bf16 checkpoint) | 2.4 s (~440 MB/s) | — |
 | Append 1 MB to a 512 MB video | 1 new chunk, 154 reused | ✅ dedup works |
 | Fine-tuned copy of a 256 MB checkpoint | 183.6 MB new (dedup finds nothing) | expected; see delta below |
+
+**With packfiles** (same 100k-file dataset, after 7 snapshots):
+
+| | Before packfiles | With packfiles |
+|---|---|---|
+| Disk used by `.ledger` after the first snapshot | 823 MB | **~100 MB** |
+| First snapshot, 100k files | 6.3 s | **3.2 s** |
+| Re-snapshot, 10 changed | 0.52 s | 0.61 s (includes fsync) |
+| 7 snapshots of 193 MB, disk used | — | 105.7 MB (12.8× vs full copies) |
+| `gc --keep-days 0 --keep-min 2` | — | 0.7 s, pruned 5 snapshots |
+| `verify` (re-hash all 193 MB) | — | 3.4 s |
 
 Compression probe (`cargo run --release --example codec_probe -- <file> [base]`):
 
@@ -83,18 +119,19 @@ What this confirms:
 
 ## Known gaps (honest list)
 
-- **Packfiles are the top priority.** 100k small files take 80.5 MB of objects but 812 MB on disk, because every tiny object uses a full filesystem block. Packing (ARCHITECTURE.md §5.1) fixes this.
-- **Durability:** objects aren't fsynced individually yet (the SQLite metadata is, with `synchronous=FULL`). A crash during a snapshot could leave a ref pointing at objects that never reached the disk. Planned fix: a batched sync before the ref update.
 - **Not implemented yet:**
+  - the `delta` transform for fine-tuned checkpoints (next);
   - Bao range verification;
   - encryption;
-  - garbage collection and retention;
   - remote backends and sync;
   - the search index;
-  - the `delta` transform;
   - prolly-tree splitting for huge directories;
   - three-way merge for undo when files changed after a session;
-  - checkpoints during a session (only start and end snapshots for now).
+  - "daily snapshot" thinning in retention (today it's a single age cutoff);
+  - incremental GC marking across runs.
+- **GC leaves some garbage** inside packs that are still more than half live (by design). Repeated GCs reclaim it as packs thin out.
+- **Ctrl-C during `ledger run`** stops ledger along with the agent and leaves the session "running". `ledger end <id>` closes it. Signal forwarding is planned.
+- **Racy-timestamp safety:** files written less than 2 s before a snapshot are re-read on the next snapshot instead of trusted to the cache. That's correct, but it shows up as extra rehashing right after bulk writes.
 - **Platforms:**
   - Linux has been tested; macOS should build, but hasn't been run. The Mac app and the FSEvents watcher need a Mac.
   - The unreadable-file test is skipped when running as root, because root ignores permissions. This VM runs as root.
@@ -106,9 +143,9 @@ What this confirms:
 ARCHITECTURE.md        design (v0.2)
 specs/formats.md       byte-level format spec with test vectors (frozen v1)
 crates/ledger-core     engine library: id, objects, frame, chunker, store, meta, repo,
-                       diff, restore, session, verify
+                       diff, restore, session, verify, gc
 crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 34 tests: unit, end-to-end and pinned format vectors.
+Tests: `cargo test` runs 43 tests: unit, end-to-end and pinned format vectors.

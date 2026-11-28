@@ -112,19 +112,43 @@ Chunks **and** structured objects are stored in this frame. Structured objects u
 - Doc-profile chunks are a single frame. Large-profile chunks use 256 KiB frames.
 - If the pipeline would save less than 5% on the first frame, the writer stores an empty pipeline.
 
-## 4. Repository layout (local backend)
+## 4. Pack files
+
+Stored frames under **1 MiB** are packed. Larger frames are stored loose (§5). A pack is immutable, and its key is `packs/<BLAKE3 of the whole pack, 64 hex chars>.pack`. All integers are little-endian.
+
+| Part | Contents |
+|---|---|
+| header (8 B) | magic `"LGP1"`, version `1`, 3 reserved zero bytes |
+| data | stored frames (§3), concatenated |
+| index | `count: u32`, then `count` × 45-byte entries: `kind: u8` (§1 kind byte), `hash: [32]`, `offset: u64` (from start of pack), `len: u32` |
+| footer (48 B) | `index_offset: u64`, `index_len: u32`, `index_hash: [32]` = BLAKE3(index bytes), magic `"LGPE"` |
+
+- Index entries are sorted by (kind byte, hash).
+- **Readers must check:**
+  - the footer magic;
+  - that `index_offset + index_len + 48 == file size`;
+  - `index_hash`.
+
+  A pack that fails these checks is reported and skipped, never fatal to the repository.
+- Each object read from a pack is still verified against its own ID (§1).
+- The same object may appear in more than one pack (after compaction). Any copy is valid.
+- **Writer policy:** target pack size 32 MiB.
+
+## 5. Repository layout (local backend)
 
 ```
 <folder>/.ledger/
   FORMAT              "1\n"
-  meta.db             SQLite: refs, events, scan_cache, sessions
-  objects/<hh>/<62 hex chars>.<prefix>     one frame-encoded object per file
+  lock                exclusive advisory lock held by any process using the repository
+  meta.db             SQLite: refs, events, scan_cache, sessions, settings (e.g. horizon)
+  objects/packs/<64 hex chars>.pack            packed small objects (§4)
+  objects/<hh>/<62 hex chars>.<prefix>         loose large objects
 ```
 
 - `hh` is the first two hex characters of the hash.
 - Objects are immutable and written by temp-file plus atomic rename.
 
-## 5. Event log hash chain
+## 6. Event log hash chain
 
 ```
 event_hash(n) = BLAKE3( event_hash(n-1) ‖ utf8("{seq}\n{time}\n{kind}\n{payload}") )
@@ -133,7 +157,17 @@ event_hash(0) = 32 zero bytes
 
 `seq` starts at 1 with no gaps. Verification recomputes the whole chain; any edited, inserted or removed event fails.
 
-## 6. Test vectors
+## 7. Durability rules
+
+Writers must follow this order. A crash at any point then leaves every ref, and every scan-cache entry, pointing at data that is on disk.
+
+1. Write the objects, then **sync** them (fsync files and their directories, or the backend's equivalent).
+2. Only then update the scan cache, or move a ref by compare-and-swap.
+3. **GC compaction:** write and sync the new pack **before** deleting the old one.
+
+Retention never rewrites commits. The oldest retained commit (the *horizon*) is stored in `settings`, and readers treat its parents as pruned.
+
+## 8. Test vectors
 
 | Input | Output |
 |---|---|

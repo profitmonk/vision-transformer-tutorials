@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+notify.workspace = true
 humantime.workspace = true
 ledger-core = { path = "../ledger-core" }
 

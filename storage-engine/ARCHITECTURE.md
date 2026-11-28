@@ -567,11 +567,11 @@ Measured on a 4-core Linux VM with synthetic data; details are in `README.md`.
 | Domain-prefixed chunk IDs would break Bao range verification | Chunk IDs are plain BLAKE3 (§3.1) |
 | Session attribution by time window also catches the user's own edits during a run | Expected (§8.1). An MCP proxy or process attribution would sharpen it |
 
-**Revised next steps:**
-1. Packfiles.
-2. Batched fsync before ref updates.
-3. GC and retention.
-4. Checkpoints during sessions.
-5. The `delta` transform.
+**Revised next steps (status):**
+1. ~~Packfiles~~: done. 100k files now use about 100 MB on disk instead of 823 MB, and the first snapshot is 2× faster.
+2. ~~Batched fsync before ref updates~~: done (`specs/formats.md` §7), plus a repository lock.
+3. ~~GC and retention~~: done. Age cutoff with a minimum to keep, protection for sessions under review, and compaction that writes before it deletes.
+4. ~~Checkpoints during sessions~~: done. Triggered by file events, with a polling fallback.
+5. The `delta` transform: **next**.
 6. Bao outboards.
 7. Then remote backends (M4).

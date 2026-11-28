@@ -5,6 +5,7 @@
 pub mod chunker;
 pub mod diff;
 pub mod frame;
+pub mod gc;
 pub mod id;
 pub mod meta;
 pub mod objects;

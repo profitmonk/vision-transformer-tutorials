@@ -28,6 +28,9 @@ pub struct Repo {
     root: PathBuf,
     pub store: ObjectStore,
     pub meta: Meta,
+    /// Exclusive lock on `.ledger/lock`, held for the life of this handle, so
+    /// only one ledger process mutates the repository at a time.
+    _lock: fs::File,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -247,7 +250,21 @@ impl Repo {
         if fmt.trim() != "1" {
             bail!("unsupported repository format {:?} in {}", fmt.trim(), dir.display());
         }
-        Ok(Repo { store: ObjectStore::local(&dir.join("objects"))?, meta: Meta::open(&dir.join("meta.db"))?, root })
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                eprintln!("ledger: waiting for another ledger process to finish…");
+                lock.lock()?;
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e).context("locking the repository"),
+        }
+        Ok(Repo {
+            store: ObjectStore::local(&dir.join("objects"))?,
+            meta: Meta::open(&dir.join("meta.db"))?,
+            root,
+            _lock: lock,
+        })
     }
 
     /// Open the repository containing `start` (searching parent directories).
@@ -335,6 +352,7 @@ impl Repo {
 
     /// Commits from `from` following first parents (newest first).
     pub fn log(&self, from: Option<ObjectId>, limit: usize) -> Result<Vec<(ObjectId, Commit)>> {
+        let horizon = self.horizon()?;
         let mut out = Vec::new();
         let mut cur = match from {
             Some(c) => Some(c),
@@ -345,10 +363,19 @@ impl Repo {
                 break;
             }
             let c = self.read_commit(&id)?;
-            cur = c.parent_ids().first().copied();
+            cur = if Some(id) == horizon { None } else { c.parent_ids().first().copied() };
             out.push((id, c));
         }
         Ok(out)
+    }
+
+    /// The oldest retained commit; history before it has been pruned (§13).
+    pub fn horizon(&self) -> Result<Option<ObjectId>> {
+        self.meta.get_setting("horizon")?.filter(|s| !s.is_empty()).map(|s| ObjectId::parse(&s)).transpose()
+    }
+
+    pub fn ledger_dir(&self) -> PathBuf {
+        self.root.join(LEDGER_DIR)
     }
 
     /// Resolve `HEAD`, `HEAD~N`, `main`, a full commit id, or a unique prefix.
@@ -382,7 +409,11 @@ impl Repo {
                 }
             }
         };
+        let horizon = self.horizon()?;
         for _ in 0..back {
+            if Some(id) == horizon {
+                bail!("{spec}: history before {} was pruned by `ledger gc`", id.short());
+            }
             id = *self
                 .read_commit(&id)?
                 .parent_ids()
@@ -540,23 +571,23 @@ impl Repo {
         }
         let tree = root_tree.ok_or_else(|| anyhow!("repository root was not scanned"))?;
 
-        // 4. Update the scan cache.
+        // 4. Durability order (§6, specs/formats.md §7): objects are synced before
+        //    the scan cache may point at them and before the ref may move.
         let seen: HashSet<&[u8]> = files.iter().map(|(r, _)| r.as_os_str().as_bytes()).collect();
         let removed: Vec<Vec<u8>> = cache.keys().filter(|k| !seen.contains(k.as_slice())).cloned().collect();
-        self.meta.update_scan_cache(&upserts, &removed)?;
-        stats.elapsed = t0.elapsed();
-
-        if !opts.commit {
+        let parent = self.head()?;
+        let unchanged = match parent {
+            Some(p) => !opts.allow_empty && self.read_commit(&p)?.tree_id() == tree,
+            None => false,
+        };
+        if !opts.commit || unchanged {
+            self.store.sync()?;
+            self.meta.update_scan_cache(&upserts, &removed)?;
+            stats.elapsed = t0.elapsed();
             return Ok(Snapshot { tree, commit: None, stats, skipped });
         }
 
-        // 5. Commit and move the ref atomically.
-        let parent = self.head()?;
-        if let Some(p) = parent {
-            if !opts.allow_empty && self.read_commit(&p)?.tree_id() == tree {
-                return Ok(Snapshot { tree, commit: None, stats, skipped });
-            }
-        }
+        // 5. Commit, sync, then move the ref atomically.
         let commit = Commit {
             tree: *tree.hash(),
             parents: parent.iter().map(|p| *p.hash()).collect(),
@@ -567,6 +598,8 @@ impl Repo {
             meta: opts.meta.clone(),
         };
         let cid = self.store.put_object(Kind::Commit, &commit.encode())?;
+        self.store.sync()?;
+        self.meta.update_scan_cache(&upserts, &removed)?;
         if !self.meta.cas_ref(MAIN_REF, parent, cid)? {
             bail!("another process updated the repository during this snapshot; nothing was lost, retry");
         }

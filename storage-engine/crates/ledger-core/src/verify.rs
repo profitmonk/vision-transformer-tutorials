@@ -3,9 +3,9 @@
 use crate::id::{Kind, ObjectId};
 use crate::objects::EntryKind;
 use crate::repo::Repo;
-use crate::store::parse_object_key;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 
 #[derive(Debug, Default)]
 pub struct VerifyReport {
@@ -15,21 +15,39 @@ pub struct VerifyReport {
     pub chunks: usize,
     pub chunk_bytes: u64,
     pub events: usize,
+    pub packs: usize,
     pub unreachable: usize,
 }
 
-/// Walk every object reachable from every ref and verify its hash, plus the event log.
-pub fn verify(repo: &Repo) -> Result<VerifyReport> {
-    let mut r = VerifyReport { events: repo.meta.verify_events()?, ..Default::default() };
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut commits: Vec<ObjectId> = repo.meta.refs()?.into_iter().map(|(_, c)| c).collect();
-    while let Some(cid) = commits.pop() {
+/// Retained commits: every ref back to the retention horizon (§13).
+pub(crate) fn retained_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
+    let horizon = repo.horizon()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut stack: Vec<ObjectId> = repo.meta.refs()?.into_iter().map(|(_, c)| c).collect();
+    while let Some(cid) = stack.pop() {
         if !seen.insert(cid) {
             continue;
         }
+        out.push(cid);
+        if Some(cid) != horizon {
+            stack.extend(repo.read_commit(&cid)?.parent_ids());
+        }
+    }
+    Ok(out)
+}
+
+/// Walk every retained object, verify its hash, and check the event log.
+pub fn verify(repo: &Repo) -> Result<VerifyReport> {
+    if let Some(e) = repo.store.load_errors().first() {
+        bail!("damaged pack: {e}");
+    }
+    let mut r = VerifyReport { events: repo.meta.verify_events()?, packs: repo.store.packs().len(), ..Default::default() };
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    for cid in retained_commits(repo)? {
+        seen.insert(cid);
         let c = repo.read_commit(&cid)?;
         r.commits += 1;
-        commits.extend(c.parent_ids());
         let mut trees = vec![c.tree_id()];
         while let Some(tid) = trees.pop() {
             if !seen.insert(tid) {
@@ -45,8 +63,7 @@ pub fn verify(repo: &Repo) -> Result<VerifyReport> {
             }
         }
     }
-    let stored = repo.store.backend().list()?;
-    r.unreachable = stored.iter().filter_map(|(k, _)| parse_object_key(k)).filter(|id| !seen.contains(id)).count();
+    r.unreachable = repo.store.all_ids()?.into_iter().filter(|id| !seen.contains(id)).count();
     Ok(r)
 }
 
@@ -76,11 +93,14 @@ pub struct Stats {
     /// Size of the latest snapshot.
     pub head_bytes: u64,
     pub head_files: u64,
-    /// Sum of the sizes of every snapshot in history (what full copies would cost).
+    /// Sum of the sizes of every retained snapshot (what full copies would cost).
     pub all_snapshots_bytes: u64,
-    /// Bytes actually stored on disk (after dedup and compression).
+    /// Bytes of stored objects (packs + loose), after dedup and compression.
     pub stored_bytes: u64,
-    pub stored_objects: usize,
+    pub packs: usize,
+    pub loose_objects: usize,
+    /// Disk space actually allocated for `.ledger` (includes filesystem block overhead).
+    pub allocated_bytes: u64,
 }
 
 fn tree_size(repo: &Repo, id: &ObjectId, memo: &mut HashMap<ObjectId, (u64, u64)>) -> Result<(u64, u64)> {
@@ -119,9 +139,16 @@ pub fn stats(repo: &Repo) -> Result<Stats> {
         s.all_snapshots_bytes += b;
     }
     s.commits = log.len();
-    for (_, size) in repo.store.backend().list()? {
-        s.stored_bytes += size;
-        s.stored_objects += 1;
+    let packs = repo.store.packs();
+    s.packs = packs.len();
+    s.stored_bytes = packs.iter().map(|p| p.size).sum();
+    let loose = repo.store.loose()?;
+    s.loose_objects = loose.len();
+    s.stored_bytes += loose.iter().map(|(_, l)| l.size).sum::<u64>();
+    for e in walkdir::WalkDir::new(repo.ledger_dir()).into_iter().flatten() {
+        if let Ok(md) = e.metadata() {
+            s.allocated_bytes += md.blocks() * 512;
+        }
     }
     Ok(s)
 }

@@ -235,3 +235,127 @@ fn unsafe_is_root() -> bool {
     fs::remove_file(&p).ok();
     uid == 0
 }
+
+// ---------- packfiles, GC, retention, checkpoints ----------
+
+use ledger_core::gc::{gc, GcOptions};
+use std::time::Duration;
+
+fn gc_now(keep_days: Option<f64>, keep_min: usize) -> GcOptions {
+    GcOptions { keep_days, keep_min, grace: Duration::ZERO, ..Default::default() }
+}
+
+#[test]
+fn small_files_go_into_few_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..3000 {
+        write(dir.path(), &format!("d{}/f{i}.txt", i % 30), format!("file {i}\n").as_bytes());
+    }
+    let mut repo = Repo::init(dir.path()).unwrap();
+    snap(&mut repo, "one");
+    let st = verify::stats(&repo).unwrap();
+    assert_eq!(st.loose_objects, 0);
+    assert!(st.packs <= 2, "{} packs", st.packs);
+    drop(repo);
+    // Everything is readable after reopening (index rebuilt from pack files).
+    let repo = Repo::open(dir.path()).unwrap();
+    let r = verify::verify(&repo).unwrap();
+    assert_eq!(r.manifests, 3000);
+}
+
+#[test]
+fn gc_removes_garbage_and_keeps_everything_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    populate(dir.path());
+    let mut repo = Repo::init(dir.path()).unwrap();
+    snap(&mut repo, "one");
+    // Probe snapshots write objects that no commit references.
+    write(dir.path(), "scratch.bin", &noise("scratch", 3 * 1024 * 1024));
+    repo.snapshot(&SnapshotOptions::probe()).unwrap();
+    fs::remove_file(dir.path().join("scratch.bin")).unwrap();
+    let before = verify::verify(&repo).unwrap();
+    assert!(before.unreachable > 0);
+
+    let dry = gc(&mut repo, &GcOptions { dry_run: true, ..gc_now(None, 10) }).unwrap();
+    assert!(dry.bytes_freed > 0);
+    assert!(verify::verify(&repo).unwrap().unreachable == before.unreachable, "dry run deleted something");
+
+    let r = gc(&mut repo, &gc_now(None, 10)).unwrap();
+    assert!(r.loose_deleted >= 1);
+    let after = verify::verify(&repo).unwrap();
+    assert_eq!(after.unreachable, 0);
+    assert_eq!(after.commits, before.commits);
+}
+
+#[test]
+fn retention_prunes_old_history_but_head_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    populate(dir.path());
+    let mut repo = Repo::init(dir.path()).unwrap();
+    for i in 0..5 {
+        write(dir.path(), "data/blob.bin", &noise(&format!("v{i}"), 2 * 1024 * 1024));
+        snap(&mut repo, &format!("v{i}"));
+    }
+    let head = repo.head().unwrap().unwrap();
+    let st_before = verify::stats(&repo).unwrap();
+    // keep_days = 0 prunes everything except the newest keep_min snapshots.
+    let r = gc(&mut repo, &gc_now(Some(0.0), 2)).unwrap();
+    assert_eq!(r.commits_kept, 2);
+    assert!(r.commits_pruned >= 3);
+    assert_eq!(repo.log(None, 100).unwrap().len(), 2);
+    assert!(repo.resolve("HEAD~5").is_err());
+    let st_after = verify::stats(&repo).unwrap();
+    assert!(st_after.stored_bytes < st_before.stored_bytes);
+    verify::verify(&repo).unwrap();
+
+    // Wreck and restore from what's left.
+    let original = capture(dir.path());
+    write(dir.path(), "data/blob.bin", b"x");
+    restore(&mut repo, &RestoreOptions { target: head, paths: vec![], message: None, session: None }).unwrap();
+    assert_eq!(capture(dir.path()), original);
+}
+
+#[test]
+fn retention_never_prunes_an_open_session() {
+    let dir = tempfile::tempdir().unwrap();
+    populate(dir.path());
+    let mut repo = Repo::init(dir.path()).unwrap();
+    let st = session::start(&mut repo, "agent", "agent").unwrap();
+    for i in 0..4 {
+        write(dir.path(), "README.md", format!("v{i}").as_bytes());
+        snap(&mut repo, "later");
+    }
+    session::finish(&mut repo, st.id, "agent").unwrap();
+    gc(&mut repo, &gc_now(Some(0.0), 1)).unwrap();
+    // The session is still under review, so its start must survive.
+    assert!(repo.read_commit(&st.start).is_ok());
+    assert!(repo.log(None, 100).unwrap().iter().any(|(id, _)| *id == st.start));
+
+    // Once accepted, it can be pruned and is marked expired.
+    session::accept(&mut repo, st.id).unwrap();
+    let r = gc(&mut repo, &gc_now(Some(0.0), 1)).unwrap();
+    assert_eq!(r.sessions_expired, 1);
+    assert!(session::undo(&mut repo, st.id, vec![], true).is_err());
+    verify::verify(&repo).unwrap();
+}
+
+#[test]
+fn checkpoints_allow_rewinding_inside_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    populate(dir.path());
+    let mut repo = Repo::init(dir.path()).unwrap();
+    let st = session::start(&mut repo, "agent", "agent").unwrap();
+    write(dir.path(), "step.txt", b"step 1");
+    let c1 = session::checkpoint(&mut repo, st.id, "agent").unwrap().unwrap();
+    assert!(session::checkpoint(&mut repo, st.id, "agent").unwrap().is_none(), "no change, no checkpoint");
+    let after_step1 = capture(dir.path());
+    write(dir.path(), "step.txt", b"step 2: broke things");
+    fs::remove_dir_all(dir.path().join("docs")).unwrap();
+    session::finish(&mut repo, st.id, "agent").unwrap();
+    let commits = session::session_commits(&repo, st.id).unwrap();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].0, c1);
+    // Rewind to the checkpoint, not all the way to the start.
+    restore(&mut repo, &RestoreOptions { target: c1, paths: vec![], message: None, session: Some(st.id) }).unwrap();
+    assert_eq!(capture(dir.path()), after_step1);
+}

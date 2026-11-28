@@ -22,6 +22,7 @@ tempfile = "3"
 thiserror = "1"
 walkdir = "2"
 zstd = "0.13"
+notify = "8"
 
 [profile.release]
 debug = 1

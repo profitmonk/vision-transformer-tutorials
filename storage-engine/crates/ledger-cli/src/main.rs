@@ -4,9 +4,13 @@ use ledger_core::diff::{diff_trees, summarize, Summary};
 use ledger_core::objects::{Author, EntryKind};
 use ledger_core::repo::{Repo, SnapshotOptions};
 use ledger_core::restore::{restore, RestoreOptions};
+use ledger_core::gc::{gc, GcOptions};
 use ledger_core::{session, verify};
+use notify::{RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "ledger", version, about = "Snapshot folders, review what changed, undo anything.")]
@@ -60,9 +64,17 @@ enum Cmd {
     Run {
         #[arg(long)]
         name: Option<String>,
+        /// Don't take checkpoint snapshots while the command runs.
+        #[arg(long)]
+        no_checkpoints: bool,
+        /// Checkpoint after this many seconds without file changes.
+        #[arg(long, default_value_t = 2)]
+        quiet_secs: u64,
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
+    /// Close a session left running (e.g. after Ctrl-C) by taking its end snapshot.
+    End { id: u64 },
     /// List agent sessions.
     Sessions,
     /// Review what a session changed.
@@ -83,6 +95,21 @@ enum Cmd {
     },
     /// Verify every stored object and the event log.
     Verify,
+    /// Delete unreferenced data and (optionally) prune old snapshots.
+    Gc {
+        /// Prune snapshots older than this many days (default: keep all history).
+        #[arg(long)]
+        keep_days: Option<f64>,
+        /// Always keep at least this many recent snapshots.
+        #[arg(long, default_value_t = 10)]
+        keep_min: usize,
+        /// Never delete data written in the last N seconds.
+        #[arg(long, default_value_t = 600)]
+        grace_secs: u64,
+        /// Report what would be deleted without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Storage usage, dedup and compression.
     Stats,
     /// Show the tamper-evident event log.
@@ -188,9 +215,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         print_skipped(&snap.skipped);
         return Ok(ExitCode::SUCCESS);
     }
+    if let Cmd::Run { name, no_checkpoints, quiet_secs, command } = cli.cmd {
+        return run_session(&dir, name, command, !no_checkpoints, quiet_secs);
+    }
     let mut repo = Repo::open(&dir)?;
     match cli.cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Run { .. } => unreachable!(),
         Cmd::Snapshot { message, allow_empty } => {
             let mut o = SnapshotOptions::new(message, Author::human(user_name()));
             o.allow_empty = allow_empty;
@@ -278,27 +308,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 _ => bail!("{} is not a file in that snapshot", path.display()),
             }
         }
-        Cmd::Run { name, command } => {
-            let cmdline = command.join(" ");
-            let name = name.unwrap_or_else(|| cmdline.clone());
-            let agent = Path::new(&command[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let st = session::start(&mut repo, &name, &cmdline)?;
-            print_skipped(&st.skipped);
-            eprintln!("ledger: session {} started (snapshot {}). Running: {cmdline}", st.id, st.start.short());
-            let status = std::process::Command::new(&command[0])
-                .args(&command[1..])
-                .current_dir(&dir)
-                .status()
-                .with_context(|| format!("starting {}", command[0]))?;
-            let fin = session::finish(&mut repo, st.id, &agent)?;
-            eprintln!("\nledger: session {} ended ({status}). Changes:", st.id);
-            let s = summarize(&fin.changes, Some(fin.files_before));
-            print_summary(&s, 50);
-            print_skipped(&fin.skipped);
-            if !fin.changes.is_empty() {
-                println!("\nKeep:  ledger accept {}\nUndo:  ledger undo {}    (or: ledger undo {} <paths>…)", st.id, st.id, st.id);
-            }
-            return Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::from(status.code().unwrap_or(1).clamp(1, 255) as u8) });
+        Cmd::End { id } => {
+            let fin = session::finish(&mut repo, id, "unknown")?;
+            print_summary(&summarize(&fin.changes, Some(fin.files_before)), 50);
+            println!("\nSession {id} closed. Keep: ledger accept {id}   Undo: ledger undo {id}");
         }
         Cmd::Sessions => {
             for s in repo.meta.sessions()? {
@@ -308,6 +321,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Review { id, limit } => {
             let (changes, before) = session::review(&repo, id)?;
             print_summary(&summarize(&changes, Some(before)), limit);
+            let commits = session::session_commits(&repo, id)?;
+            if commits.len() > 1 {
+                println!("\nCheckpoints during the session (restore any with `ledger restore <id>`):");
+                for (cid, c) in commits {
+                    println!("  {}  {}  {}", cid.short(), c.time, c.message);
+                }
+            }
         }
         Cmd::Accept { id } => {
             session::accept(&mut repo, id)?;
@@ -340,10 +360,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("Snapshots:            {}", s.commits);
             println!("Latest snapshot:      {} files, {}", s.head_files, human(s.head_bytes));
             println!("All snapshots (full): {}", human(s.all_snapshots_bytes));
-            println!("Stored on disk:       {} in {} objects", human(s.stored_bytes), s.stored_objects);
-            if s.stored_bytes > 0 {
-                println!("Effective ratio:      {:.1}× (dedup + compression)", s.all_snapshots_bytes as f64 / s.stored_bytes as f64);
+            println!("Stored objects:       {} ({} packs, {} loose)", human(s.stored_bytes), s.packs, s.loose_objects);
+            println!("Disk space used:      {} (including metadata and filesystem overhead)", human(s.allocated_bytes));
+            if s.allocated_bytes > 0 {
+                println!("Effective ratio:      {:.1}× (all snapshots ÷ disk used)", s.all_snapshots_bytes as f64 / s.allocated_bytes as f64);
             }
+        }
+        Cmd::Gc { keep_days, keep_min, grace_secs, dry_run } => {
+            let r = gc(&mut repo, &GcOptions { keep_days, keep_min, grace: Duration::from_secs(grace_secs), dry_run, ..Default::default() })?;
+            let verb = if dry_run { "Would free" } else { "Freed" };
+            if let Some(h) = r.new_horizon {
+                println!("Retention: keeping {} snapshots back to {}; pruning {} older.", r.commits_kept, h.short(), r.commits_pruned);
+            } else {
+                println!("Retention: keeping all {} snapshots.", r.commits_kept);
+            }
+            if r.sessions_expired > 0 {
+                println!("{} session(s) can no longer be undone (their start was pruned).", r.sessions_expired);
+            }
+            println!(
+                "{verb} {}: {} loose objects, {} empty packs, {} packs compacted ({} objects moved). {} live objects.",
+                human(r.bytes_freed), r.loose_deleted, r.packs_deleted, r.packs_compacted, r.objects_moved, r.live_objects
+            );
         }
         Cmd::Events { limit } => {
             let n = repo.meta.verify_events()?;
@@ -355,6 +392,97 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Run a command as a session, checkpointing while it works (§8.1).
+///
+/// The repository lock is released while the command runs, so `ledger status`
+/// etc. still work, and is re-taken briefly for each checkpoint.
+fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoints: bool, quiet_secs: u64) -> Result<ExitCode> {
+    let cmdline = command.join(" ");
+    let name = name.unwrap_or_else(|| cmdline.clone());
+    let agent = Path::new(&command[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (id, root) = {
+        let mut repo = Repo::open(dir)?;
+        let st = session::start(&mut repo, &name, &cmdline)?;
+        print_skipped(&st.skipped);
+        eprintln!("ledger: session {} started (snapshot {}). Running: {cmdline}", st.id, st.start.short());
+        (st.id, repo.root().to_path_buf())
+    };
+
+    let (tx, rx) = mpsc::channel::<()>();
+    let watcher = if checkpoints {
+        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                if ev.paths.iter().any(|p| !p.components().any(|c| c.as_os_str() == ".ledger")) {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        match w.and_then(|mut w| w.watch(&root, RecursiveMode::Recursive).map(|_| w)) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("ledger: file watching unavailable ({e}); checkpointing every 30 s instead");
+                None
+            }
+        }
+    } else {
+        drop(tx);
+        None
+    };
+    let poll = checkpoints && watcher.is_none();
+
+    let mut child = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(dir)
+        .spawn()
+        .with_context(|| format!("starting {}", command[0]))?;
+    let quiet = Duration::from_secs(quiet_secs);
+    let max_wait = Duration::from_secs(10);
+    let (mut dirty_since, mut last_event, mut last_poll) = (None::<Instant>, Instant::now(), Instant::now());
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(()) => {
+                last_event = Instant::now();
+                dirty_since.get_or_insert(last_event);
+                while rx.try_recv().is_ok() {}
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(200)),
+        }
+        let due = match dirty_since {
+            Some(since) => last_event.elapsed() >= quiet || since.elapsed() >= max_wait,
+            None => poll && last_poll.elapsed() >= Duration::from_secs(30),
+        };
+        if due {
+            let res = Repo::open(dir).and_then(|mut repo| session::checkpoint(&mut repo, id, &agent));
+            match res {
+                Ok(Some(c)) => eprintln!("ledger: checkpoint {} (session {id})", c.short()),
+                Ok(None) => {}
+                Err(e) => eprintln!("ledger: checkpoint failed, will retry: {e:#}"),
+            }
+            dirty_since = None;
+            last_poll = Instant::now();
+        }
+    };
+    drop(watcher);
+
+    let mut repo = Repo::open(dir)?;
+    let fin = session::finish(&mut repo, id, &agent)?;
+    eprintln!("\nledger: session {id} ended ({status}). Changes:");
+    print_summary(&summarize(&fin.changes, Some(fin.files_before)), 50);
+    print_skipped(&fin.skipped);
+    let n_checkpoints = session::session_commits(&repo, id)?.len().saturating_sub(1);
+    if n_checkpoints > 0 {
+        println!("({n_checkpoints} checkpoint(s) taken during the session; see `ledger review {id}`)");
+    }
+    if !fin.changes.is_empty() {
+        println!("\nKeep:  ledger accept {id}\nUndo:  ledger undo {id}    (or: ledger undo {id} <paths>…)");
+    }
+    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::from(status.code().unwrap_or(1).clamp(1, 255) as u8) })
 }
 
 fn main() -> ExitCode {
