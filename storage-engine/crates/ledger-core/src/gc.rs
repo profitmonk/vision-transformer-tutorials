@@ -4,8 +4,9 @@
 //!    it is pruned. Commits are never rewritten; the horizon is recorded in the
 //!    metadata store and `log` stops there.
 //! 2. **Mark** everything reachable from retained commits.
-//! 3. **Sweep**: delete unmarked loose objects, delete packs with no live
-//!    objects, and compact packs that are mostly garbage. Compaction writes and
+//! 3. **Sweep**: delete unmarked loose objects and the outboards of unmarked
+//!    chunks, delete packs with no live objects, and compact packs that are
+//!    mostly garbage. Compaction writes and
 //!    syncs the new pack *before* deleting the old one, so a crash at any point
 //!    loses nothing that is still referenced.
 
@@ -45,6 +46,7 @@ pub struct GcReport {
     pub sessions_expired: usize,
     pub live_objects: usize,
     pub loose_deleted: usize,
+    pub outboards_deleted: usize,
     pub packs_deleted: usize,
     pub packs_compacted: usize,
     pub objects_moved: usize,
@@ -175,7 +177,18 @@ pub fn gc(repo: &mut Repo, opts: &GcOptions) -> Result<GcReport> {
         }
     }
 
-    // 3b. Packs: delete empty ones, compact sparse ones.
+    // 3b. Outboards (§3.1) live exactly as long as their chunk, packed or loose.
+    for (id, l) in repo.store.outboards()? {
+        if !live.contains(&id) && age(l.modified) >= opts.grace {
+            r.outboards_deleted += 1;
+            r.bytes_freed += l.size;
+            if !opts.dry_run {
+                repo.store.delete_outboard(&id)?;
+            }
+        }
+    }
+
+    // 3c. Packs: delete empty ones, compact sparse ones.
     let mut to_delete = Vec::new();
     for p in repo.store.packs() {
         if age(p.modified) < opts.grace {

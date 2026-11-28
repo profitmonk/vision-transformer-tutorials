@@ -6,10 +6,11 @@
 //! implemented over the [`Backend`] trait, so it works the same on object
 //! storage as on local disk.
 
-use crate::frame::{self, Stage};
+use crate::frame::{self, ChunkHeader, Stage};
 use crate::id::{Kind, ObjectId};
+use crate::outboard::{self, NODE_LEN};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -405,6 +406,10 @@ impl ObjectStore {
             return Ok(PutChunk { id, new: false, stored_len: 0 });
         }
         let enc = frame::encode_chunk(plain, stages, frame_size)?;
+        if wants_outboard(plain.len(), frame_size) {
+            // Before the chunk, so a stored multi-frame chunk always has one.
+            self.put_outboard(&id, plain)?;
+        }
         let new = self.put_encoded(id, &enc, false)?;
         Ok(PutChunk { id, new, stored_len: if new { enc.len() as u64 } else { 0 } })
     }
@@ -419,10 +424,14 @@ impl ObjectStore {
         Ok(plain)
     }
 
-    /// Read a byte range of a chunk, decoding only the frames needed.
-    /// Not yet verified (Bao outboards, §3.1, are planned).
+    /// Read a byte range of a chunk, fetching and decoding only the frames
+    /// needed. **Not verified**; use [`Self::get_chunk_range_verified`].
     pub fn get_chunk_range(&self, id: &ObjectId, start: u64, len: u64) -> Result<Vec<u8>> {
-        frame::decode_range(&self.get_raw(id)?, start, len)
+        let at = self.locate(id);
+        let h = self.read_header(&at, id)?;
+        let end = range_end(&h, start, len)?;
+        let (base, buf) = self.decode_frames(&at, id, &h, start, end)?;
+        Ok(buf[(start - base) as usize..(end - base) as usize].to_vec())
     }
 
     /// Store a structured object (manifest, tree, commit) zstd-compressed.
@@ -490,6 +499,232 @@ impl ObjectStore {
 
     pub fn delete_loose(&self, id: &ObjectId) -> Result<()> {
         self.backend.delete(&object_key(id))
+    }
+}
+
+// ===== Verified range reads: Bao outboards (ARCHITECTURE.md §3.1) =====
+//
+// A multi-frame chunk (large profile, more than one 256 KiB frame) gets an
+// outboard (see `outboard.rs`), stored as its own immutable blob at
+// `<loose key of the chunk>.obao`, e.g. `ab/<62 hex>.c.obao`, wherever the
+// chunk itself lives (loose, or packed if it compressed below 1 MiB). That key
+// never parses as an object key (`parse_object_key` requires a one-letter kind
+// suffix), so object listings and GC can't mistake one for the other.
+//
+// The frame header's `has_outboard` flag (bit1) is deliberately *not* set: the
+// presence of the outboard blob is the only signal. Frames are immutable and
+// chunks written before outboards existed can never get the flag, so readers
+// would have to probe for the blob anyway; a flag that can disagree with the
+// store adds a failure mode without removing a code path. A missing outboard
+// only costs speed: reads fall back to verifying the whole chunk.
+
+/// Bytes fetched first when reading part of a chunk. Covers the header and
+/// frame table of any chunk up to ~80 MiB at 256 KiB frames; larger headers
+/// are re-read at their exact size.
+const HEADER_PROBE: usize = 4096;
+/// Outboard nodes at most this many nodes apart (4 KiB) are fetched in one read.
+const NODE_GAP: usize = 64;
+
+pub fn outboard_key(id: &ObjectId) -> String {
+    format!("{}.obao", object_key(id))
+}
+
+pub fn parse_outboard_key(key: &str) -> Option<ObjectId> {
+    parse_object_key(key.strip_suffix(".obao")?).filter(|id| id.kind() == Kind::Chunk)
+}
+
+/// Only chunks with more than one frame get an outboard: for a single frame a
+/// range read decodes the whole chunk anyway, so a full hash costs the same.
+fn wants_outboard(len: usize, frame_size: Option<u32>) -> bool {
+    frame_size.is_some_and(|fs| len > fs as usize)
+}
+
+fn range_end(h: &ChunkHeader, start: u64, len: u64) -> Result<u64> {
+    start.checked_add(len).filter(|&e| e <= h.raw_len).ok_or_else(|| anyhow!("range out of bounds"))
+}
+
+/// Where an object's stored bytes are.
+enum Location {
+    /// In the pack being built (the stored frame, copied out).
+    Pending(Vec<u8>),
+    Packed(PackLoc),
+    Loose,
+}
+
+/// What `verify` found about a chunk's outboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboardCheck {
+    /// Present and identical to the outboard rebuilt from the plaintext.
+    Consistent,
+    /// Multi-frame chunk without an outboard (e.g. written before outboards
+    /// existed). Range reads still verify, but read the whole chunk.
+    Missing,
+    /// Single-frame chunk: none needed.
+    NotNeeded,
+}
+
+impl ObjectStore {
+    fn put_outboard(&self, id: &ObjectId, plain: &[u8]) -> Result<()> {
+        let (root, ob) = outboard::build(plain);
+        debug_assert_eq!(&root, id.hash());
+        self.backend.put(&outboard_key(id), &ob)?;
+        Ok(())
+    }
+
+    fn locate(&self, id: &ObjectId) -> Location {
+        {
+            let p = self.pending.lock().unwrap();
+            if let Some(&(off, len)) = p.ids.get(id) {
+                return Location::Pending(p.buf[off as usize..off as usize + len as usize].to_vec());
+            }
+        }
+        match self.index.read().unwrap().get(id) {
+            Some(l) => Location::Packed(l.clone()),
+            None => Location::Loose,
+        }
+    }
+
+    /// `len` bytes at `start` of an object's stored frame.
+    fn read_stored(&self, at: &Location, id: &ObjectId, start: u64, len: u64) -> Result<Vec<u8>> {
+        let end = start.checked_add(len).ok_or_else(|| anyhow!("bad range"))?;
+        match at {
+            Location::Pending(b) => {
+                b.get(start as usize..end as usize).map(<[u8]>::to_vec).ok_or_else(|| anyhow!("truncated chunk {id}"))
+            }
+            Location::Packed(l) if end <= l.len as u64 => self.backend.get_range(&l.pack, l.offset + start, len),
+            Location::Packed(_) => bail!("truncated chunk {id}"),
+            Location::Loose => self.backend.get_range(&object_key(id), start, len),
+        }
+    }
+
+    /// Fetch and parse only the header and frame table of a stored chunk.
+    fn read_header(&self, at: &Location, id: &ObjectId) -> Result<ChunkHeader> {
+        let size = match at {
+            Location::Pending(b) => b.len(),
+            Location::Packed(l) => l.len as usize,
+            // Loose objects are at least LOOSE_THRESHOLD bytes (see `put_encoded`).
+            Location::Loose => LOOSE_THRESHOLD,
+        };
+        let mut head = self.read_stored(at, id, 0, HEADER_PROBE.min(size) as u64)?;
+        let need = frame::header_len(&head).with_context(|| format!("decoding {id}"))?;
+        if need > head.len() {
+            head = self.read_stored(at, id, 0, need as u64)?;
+        }
+        let h = frame::parse_header(&head).with_context(|| format!("decoding {id}"))?;
+        if h.frame_size == 0 && h.raw_len > 0 {
+            bail!("decoding {id}: frame size 0");
+        }
+        Ok(h)
+    }
+
+    /// Fetch and decode the frames covering plaintext `[start, end)`. Returns
+    /// the plaintext offset of the first decoded byte, and the decoded bytes.
+    fn decode_frames(&self, at: &Location, id: &ObjectId, h: &ChunkHeader, start: u64, end: u64) -> Result<(u64, Vec<u8>)> {
+        if start >= end {
+            return Ok((start, vec![]));
+        }
+        let fs = h.frame_size as u64;
+        let (first, last) = ((start / fs) as usize, ((end - 1) / fs) as usize);
+        let frames = &h.frames[first..=last];
+        let lo = frames.iter().map(|f| f.0).min().unwrap();
+        let hi = frames.iter().map(|f| f.0 + f.1 as u64).max().unwrap();
+        let stored = self.read_stored(at, id, h.data_offset as u64 + lo, hi - lo)?;
+        let mut out = Vec::with_capacity(((last - first + 1) as u64 * fs) as usize);
+        for (i, &(off, len)) in (first..).zip(frames) {
+            let bytes = &stored[(off - lo) as usize..(off - lo) as usize + len as usize];
+            out.extend(h.decode_frame_bytes(i, bytes).with_context(|| format!("decoding {id} frame {i}"))?);
+        }
+        Ok((first as u64 * fs, out))
+    }
+
+    /// The outboard nodes needed to verify the group-aligned range
+    /// `[start, end)`, or None if the chunk has no outboard.
+    fn read_outboard_nodes(&self, id: &ObjectId, raw_len: u64, start: u64, end: u64) -> Result<Option<BTreeMap<usize, [u8; NODE_LEN]>>> {
+        let key = outboard_key(id);
+        let need = outboard::needed_nodes(raw_len, start, end);
+        let mut nodes = BTreeMap::new();
+        let mut i = 0;
+        while i < need.len() {
+            let mut j = i;
+            while j + 1 < need.len() && need[j + 1] - need[j] <= NODE_GAP {
+                j += 1;
+            }
+            // The first read starts at 0 to include the header.
+            let from = if i == 0 { 0 } else { outboard::node_offset(need[i]) };
+            let to = outboard::node_offset(need[j]) + NODE_LEN as u64;
+            let bytes = match self.backend.get_range(&key, from, to - from) {
+                Ok(b) => b,
+                Err(_) if i == 0 && !self.backend.exists(&key)? => return Ok(None),
+                Err(e) => return Err(e.context(format!("reading outboard of {id}"))),
+            };
+            if i == 0 && outboard::parse_header(&bytes).with_context(|| format!("outboard of {id}"))? != raw_len {
+                bail!("integrity error: outboard of {id} is for a different length");
+            }
+            for &n in &need[i..=j] {
+                let at = (outboard::node_offset(n) - from) as usize;
+                nodes.insert(n, bytes[at..at + NODE_LEN].try_into()?);
+            }
+            i = j + 1;
+        }
+        Ok(Some(nodes))
+    }
+
+    /// Read a byte range of a chunk and verify it against the chunk ID.
+    ///
+    /// With an outboard, fetches only the frames covering the range (rounded
+    /// out to 16 KiB groups) plus the outboard nodes on the path to the root.
+    /// Without one, reads and verifies the whole chunk.
+    pub fn get_chunk_range_verified(&self, id: &ObjectId, start: u64, len: u64) -> Result<Vec<u8>> {
+        let at = self.locate(id);
+        let h = self.read_header(&at, id)?;
+        let end = range_end(&h, start, len)?;
+        if len == 0 {
+            return Ok(vec![]);
+        }
+        let (gs, ge) = outboard::group_range(h.raw_len, start, end);
+        let Some(nodes) = self.read_outboard_nodes(id, h.raw_len, gs, ge)? else {
+            return Ok(self.get_chunk(id)?[start as usize..end as usize].to_vec());
+        };
+        let (base, buf) = self.decode_frames(&at, id, &h, gs, ge)?;
+        outboard::verify_range(id.hash(), h.raw_len, &nodes, gs, &buf[(gs - base) as usize..(ge - base) as usize])
+            .with_context(|| format!("verifying {id}"))?;
+        Ok(buf[(start - base) as usize..(end - base) as usize].to_vec())
+    }
+
+    /// Fully verify a chunk, and its outboard if it has one (rebuilt from the
+    /// plaintext and compared byte for byte, so the root matches the ID and
+    /// every node is right). Returns the plaintext length.
+    pub fn verify_chunk(&self, id: &ObjectId) -> Result<(u64, OutboardCheck)> {
+        let raw = self.get_raw(id)?;
+        let frames = frame::parse_header(&raw).with_context(|| format!("decoding {id}"))?.frames.len();
+        let plain = frame::decode_chunk(&raw).with_context(|| format!("decoding {id}"))?;
+        let key = outboard_key(id);
+        let check = if self.backend.exists(&key)? {
+            // One hashing pass checks both: the rebuilt root is the chunk hash.
+            let (root, ob) = outboard::build(&plain);
+            if root != *id.hash() {
+                bail!("integrity error: chunk {id} does not match its hash");
+            }
+            if self.backend.get(&key)? != ob {
+                bail!("integrity error: outboard of {id} is inconsistent with the chunk");
+            }
+            OutboardCheck::Consistent
+        } else {
+            if ObjectId::for_chunk(&plain) != *id {
+                bail!("integrity error: chunk {id} does not match its hash");
+            }
+            if frames > 1 { OutboardCheck::Missing } else { OutboardCheck::NotNeeded }
+        };
+        Ok((plain.len() as u64, check))
+    }
+
+    /// Stored outboards, keyed by the chunk they belong to.
+    pub fn outboards(&self) -> Result<Vec<(ObjectId, Listed)>> {
+        Ok(self.backend.list("")?.into_iter().filter_map(|l| parse_outboard_key(&l.key).map(|id| (id, l))).collect())
+    }
+
+    pub fn delete_outboard(&self, chunk: &ObjectId) -> Result<()> {
+        self.backend.delete(&outboard_key(chunk))
     }
 }
 

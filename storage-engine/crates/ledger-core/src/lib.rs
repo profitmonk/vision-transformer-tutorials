@@ -9,6 +9,7 @@ pub mod gc;
 pub mod id;
 pub mod meta;
 pub mod objects;
+pub mod outboard;
 pub mod repo;
 pub mod restore;
 pub mod session;
