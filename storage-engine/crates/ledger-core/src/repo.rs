@@ -1,5 +1,7 @@
 //! Repository: snapshot a folder into the object store and read it back.
 
+use crate::crypto::RepoKeys;
+use crate::keys::{self, KdfParams, RecoveryKey, Unlock};
 use crate::chunker::{pipeline_for, profile_for, tensor_chunks, tensor_origin, Profile, ORIGIN_PEEK_LEN};
 use crate::delta::{self, DeltaBase};
 use crate::id::{Kind, ObjectId};
@@ -74,6 +76,8 @@ fn store_err(e: anyhow::Error) -> anyhow::Error {
     e.context(StoreWriteError)
 }
 pub const MAIN_REF: &str = "main";
+/// `.ledger/FORMAT` of an encrypted repository (specs/formats.md §10).
+pub const FORMAT_ENCRYPTED: &str = "1+enc";
 
 /// Where [`Repo::init_with`] puts the store (PLAT-1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,6 +98,48 @@ pub struct InitOptions {
     pub data_dir: Option<PathBuf>,
     /// Use this sync classification instead of detecting it (tests).
     pub sync: Option<Option<platform::SyncInfo>>,
+    /// Create an encrypted repository (REQUIREMENTS.md §12).
+    pub encryption: Option<EncryptOptions>,
+}
+
+/// How to encrypt a new repository.
+#[derive(Clone)]
+pub struct EncryptOptions {
+    pub passphrase: String,
+    pub kdf: KdfParams,
+}
+
+impl std::fmt::Debug for EncryptOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptOptions").field("passphrase", &"<redacted>").field("kdf", &self.kdf).finish()
+    }
+}
+
+/// A secret to show the user once (e.g. the recovery key); never printed by `Debug`.
+#[derive(Clone)]
+pub struct Secret(pub zeroize::Zeroizing<String>);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<secret>")
+    }
+}
+
+/// Write a new store's `FORMAT` (and, if encrypting, its key file). Returns
+/// how to unlock it and the recovery key to show once.
+fn write_format(dir: &Path, encryption: Option<&EncryptOptions>) -> Result<(Unlock, Option<RecoveryKey>)> {
+    match encryption {
+        None => {
+            fs::write(dir.join("FORMAT"), "1\n")?;
+            Ok((Unlock::Auto, None))
+        }
+        Some(e) => {
+            let (file, _master, recovery) = keys::create(&e.passphrase, e.kdf)?;
+            file.write(&dir.join(keys::KEYS_FILE))?;
+            fs::write(dir.join("FORMAT"), format!("{FORMAT_ENCRYPTED}\n"))?;
+            Ok((Unlock::passphrase(&e.passphrase), Some(recovery)))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +149,8 @@ pub struct InitReport {
     /// The store was put outside the folder.
     pub external: bool,
     pub warnings: Vec<String>,
+    /// For an encrypted repository: the recovery key, to show once.
+    pub recovery_key: Option<Secret>,
 }
 
 /// Files modified this recently are not trusted to the scan cache ("racy git"
@@ -427,23 +475,29 @@ impl Repo {
     /// detection: callers that want PLAT-1 placement use [`Repo::init_with`]).
     pub fn init(root: &Path) -> Result<Repo> {
         let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
-        Self::init_inside(root, None, None)
+        Ok(Self::init_inside(root, None, None, None)?.0)
     }
 
-    fn init_inside(root: PathBuf, machine: Option<String>, data_dir: Option<&Path>) -> Result<Repo> {
+    fn init_inside(
+        root: PathBuf,
+        machine: Option<String>,
+        data_dir: Option<&Path>,
+        encryption: Option<&EncryptOptions>,
+    ) -> Result<(Repo, Option<RecoveryKey>)> {
         let dir = root.join(LEDGER_DIR);
         if fs::symlink_metadata(&dir).is_ok() {
             bail!("{} is already a ledger repository", root.display());
         }
         fs::create_dir_all(dir.join("objects"))?;
-        fs::write(dir.join("FORMAT"), "1\n")?;
+        let (unlock, recovery) = write_format(&dir, encryption)?;
         if let Some(m) = machine {
             fs::write(dir.join(location::STORE_MACHINE_FILE), format!("{m}\n"))?;
         }
         platform::mark_store_unindexed(&dir)?;
-        let mut repo = Self::open_store(root, dir, None, data_dir)?;
-        repo.meta.append_event("init", &format!("format=1 root={}", repo.root.display()))?;
-        Ok(repo)
+        let mut repo = Self::open_store(root, dir, None, data_dir, &unlock)?;
+        let format = if recovery.is_some() { FORMAT_ENCRYPTED } else { "1" };
+        repo.meta.append_event("init", &format!("format={format} root={}", repo.root.display()))?;
+        Ok((repo, recovery))
     }
 
     /// Start protecting `root`, placing the store per PLAT-1: inside the
@@ -472,7 +526,7 @@ impl Repo {
             (StorePlacement::Auto, None) => StorePlacement::Inside,
             (p, _) => p.clone(),
         };
-        let mut report = InitReport { sync: sync.clone(), external: false, warnings: vec![] };
+        let mut report = InitReport { sync: sync.clone(), external: false, warnings: vec![], recovery_key: None };
         match placement {
             StorePlacement::Auto => unreachable!(),
             StorePlacement::Inside => {
@@ -490,7 +544,9 @@ impl Repo {
                     (Some(_), None) => bail!("cannot determine this machine's id (no HOME) for a store in a synced folder"),
                     (None, _) => None,
                 };
-                Ok((Self::init_inside(root, machine, data.as_deref())?, report))
+                let (repo, recovery) = Self::init_inside(root, machine, data.as_deref(), opts.encryption.as_ref())?;
+                report.recovery_key = recovery.map(|r| Secret(r.display()));
+                Ok((repo, report))
             }
             StorePlacement::External(dir) => {
                 let reg = reg.ok_or_else(|| anyhow!("no per-machine data directory (HOME is not set); use --store <dir>"))?;
@@ -535,7 +591,8 @@ impl Repo {
                 }
                 let machine = platform::machine_id(&reg.data_dir)?;
                 fs::create_dir_all(store.join("objects"))?;
-                fs::write(store.join("FORMAT"), "1\n")?;
+                let (unlock, recovery) = write_format(&store, opts.encryption.as_ref())?;
+                report.recovery_key = recovery.map(|r| Secret(r.display()));
                 fs::write(store.join(location::STORE_MACHINE_FILE), format!("{machine}\n"))?;
                 platform::mark_store_unindexed(&store)?;
                 let (folder_dev, folder_ino) = location::folder_id(&root)?;
@@ -543,7 +600,7 @@ impl Repo {
                 // The registry entry is written last: until then the store is
                 // an orphan directory, never a half-made repository.
                 reg.put(&b)?;
-                let mut repo = Self::open_store(root, b.store.clone(), Some(b.clone()), Some(&reg.data_dir))?;
+                let mut repo = Self::open_store(root, b.store.clone(), Some(b.clone()), Some(&reg.data_dir), &unlock)?;
                 repo.meta.append_event(
                     "init",
                     &format!("format=1 root={} store={} repo-id={}", repo.root.display(), b.store.display(), b.repo_id),
@@ -577,17 +634,46 @@ impl Repo {
         b.folder = root.clone();
         b.store = store.clone();
         reg.put(&b)?;
-        let mut repo = Self::open_store(root, store, Some(b), Some(&data))?;
+        let mut repo = Self::open_store(root, store, Some(b), Some(&data), &Unlock::Auto)?;
         repo.meta.append_event("attach", &format!("root={} previous-root={}", repo.root.display(), old.display()))?;
         Ok(repo)
     }
 
-    fn open_at(root: PathBuf, data_dir: Option<&Path>) -> Result<Repo> {
-        let dir = root.join(LEDGER_DIR);
-        Self::open_store(root, dir, None, data_dir)
+    /// Create an **encrypted** repository with the store in the folder
+    /// (REQUIREMENTS.md §12): a random master key, wrapped by `passphrase`
+    /// (Argon2id with `kdf`) and by a recovery key, which is returned and must
+    /// be shown to the user once. `FORMAT` is `1+enc`, so builds without
+    /// encryption refuse it. [`Repo::init_with`] does the same with PLAT-1
+    /// store placement.
+    pub fn init_encrypted(root: &Path, passphrase: &str, kdf: KdfParams) -> Result<(Repo, RecoveryKey)> {
+        let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
+        let enc = EncryptOptions { passphrase: passphrase.to_string(), kdf };
+        let (repo, recovery) = Self::init_inside(root, None, None, Some(&enc))?;
+        Ok((repo, recovery.expect("encrypted init returns a recovery key")))
     }
 
-    fn open_external(root: PathBuf, b: Binding, data_dir: Option<&Path>) -> Result<Repo> {
+    /// Whether objects are encrypted (and IDs keyed).
+    pub fn is_encrypted(&self) -> bool {
+        self.store.keys().is_some()
+    }
+
+    /// Re-wrap the master key under a new passphrase. The recovery key keeps
+    /// working; the old passphrase stops working.
+    pub fn change_passphrase(&self, unlock: &Unlock, new: &str, kdf: KdfParams) -> Result<()> {
+        let path = self.ledger_dir().join(keys::KEYS_FILE);
+        if !self.is_encrypted() {
+            bail!("this repository is not encrypted");
+        }
+        let master = keys::unlock(&path, unlock)?;
+        keys::change_passphrase(&path, &master, new, kdf)
+    }
+
+    fn open_at(root: PathBuf, data_dir: Option<&Path>, unlock: &Unlock) -> Result<Repo> {
+        let dir = root.join(LEDGER_DIR);
+        Self::open_store(root, dir, None, data_dir, unlock)
+    }
+
+    fn open_external(root: PathBuf, b: Binding, data_dir: Option<&Path>, unlock: &Unlock) -> Result<Repo> {
         if !b.store.is_dir() {
             bail!("the store for {} ({}) is missing", root.display(), b.store.display());
         }
@@ -597,15 +683,36 @@ impl Repo {
         if copy.as_ref().map(|c| c.repo_id.as_str()) != Some(b.repo_id.as_str()) {
             bail!("{} does not hold repository {} (registered for {})", b.store.display(), b.repo_id, root.display());
         }
-        Self::open_store(root, b.store.clone(), Some(b), data_dir)
+        Self::open_store(root, b.store.clone(), Some(b), data_dir, unlock)
     }
 
-    fn open_store(root: PathBuf, dir: PathBuf, binding: Option<Binding>, data_dir: Option<&Path>) -> Result<Repo> {
+    fn open_store(
+        root: PathBuf,
+        dir: PathBuf,
+        binding: Option<Binding>,
+        data_dir: Option<&Path>,
+        unlock: &Unlock,
+    ) -> Result<Repo> {
         let fmt = fs::read_to_string(dir.join("FORMAT")).unwrap_or_default();
-        if fmt.trim() != "1" {
-            bail!("unsupported repository format {:?} in {}", fmt.trim(), dir.display());
-        }
+        let encrypted = match fmt.trim() {
+            // A key file next to a plain FORMAT is never ignored: writing
+            // plaintext objects into an encrypted repository would leak them.
+            "1" if dir.join(keys::KEYS_FILE).exists() => {
+                bail!("{} has a key file but FORMAT says unencrypted; refusing to open", dir.display())
+            }
+            "1" => false,
+            FORMAT_ENCRYPTED => true,
+            other => bail!("unsupported repository format {other:?} in {}", dir.display()),
+        };
         location::check_machine(&dir, data_dir)?;
+        // Unlock before taking the lock: a passphrase prompt must not block
+        // other ledger processes.
+        let repo_keys = if encrypted {
+            let master = keys::unlock(&dir.join(keys::KEYS_FILE), unlock)?;
+            Some(std::sync::Arc::new(RepoKeys::derive(&master)))
+        } else {
+            None
+        };
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -617,8 +724,12 @@ impl Repo {
         }
         // Stores made before PLAT-7 get the Spotlight marker on first open.
         let _ = platform::mark_store_unindexed(&dir);
+        let mut store = ObjectStore::local(&dir.join("objects"))?;
+        if let Some(k) = repo_keys {
+            store = store.with_keys(k);
+        }
         Ok(Repo {
-            store: ObjectStore::local(&dir.join("objects"))?,
+            store,
             meta: Meta::open(&dir.join("meta.db"))?,
             root,
             store_dir: dir,
@@ -629,8 +740,16 @@ impl Repo {
     }
 
     /// Open the repository containing `start` (searching parent directories).
+    /// An encrypted repository is unlocked with [`Unlock::Auto`]
+    /// (`LEDGER_PASSPHRASE`, `LEDGER_RECOVERY_KEY`, or the CLI's prompt).
     pub fn open(start: &Path) -> Result<Repo> {
-        Self::open_with(start, platform::data_dir().as_deref())
+        Self::open_in(start, platform::data_dir().as_deref(), &Unlock::Auto)
+    }
+
+    /// [`Repo::open`] with an explicit way to unlock an encrypted repository
+    /// (ignored for unencrypted ones).
+    pub fn open_unlocked(start: &Path, unlock: &Unlock) -> Result<Repo> {
+        Self::open_in(start, platform::data_dir().as_deref(), unlock)
     }
 
     /// [`Repo::open`] with an explicit per-machine data directory (registry).
@@ -640,14 +759,19 @@ impl Repo {
     /// externally that was moved or renamed on the same volume is found by
     /// its device and inode, and the registry is updated.
     pub fn open_with(start: &Path, data_dir: Option<&Path>) -> Result<Repo> {
+        Self::open_in(start, data_dir, &Unlock::Auto)
+    }
+
+    /// The general open: explicit data directory and unlock method.
+    pub fn open_in(start: &Path, data_dir: Option<&Path>, unlock: &Unlock) -> Result<Repo> {
         let start = start.canonicalize().with_context(|| format!("{} does not exist", start.display()))?;
         let entries = data_dir.map(|d| Registry::new(d).entries()).unwrap_or_default();
         for cur in start.ancestors() {
             let inside = cur.join(LEDGER_DIR).is_dir();
             let ext: Vec<&Binding> = entries.iter().filter(|b| b.folder == cur).collect();
             match (inside, ext.as_slice()) {
-                (true, []) => return Self::open_at(cur.to_path_buf(), data_dir),
-                (false, [b]) => return Self::open_external(cur.to_path_buf(), (*b).clone(), data_dir),
+                (true, []) => return Self::open_at(cur.to_path_buf(), data_dir, unlock),
+                (false, [b]) => return Self::open_external(cur.to_path_buf(), (*b).clone(), data_dir, unlock),
                 (false, []) => {}
                 _ => bail!(
                     "{} has more than one ledger store (an in-folder .ledger and/or several registered stores); \
@@ -671,7 +795,7 @@ impl Repo {
                     nb.folder = cur.to_path_buf();
                     reg.put(&nb)?;
                     eprintln!("ledger: {} was moved to {}; updated its store registration", b.folder.display(), cur.display());
-                    let mut repo = Self::open_external(cur.to_path_buf(), nb, data_dir)?;
+                    let mut repo = Self::open_external(cur.to_path_buf(), nb, data_dir, unlock)?;
                     repo.meta.append_event("moved", &format!("root={} previous-root={}", cur.display(), b.folder.display()))?;
                     return Ok(repo);
                 }

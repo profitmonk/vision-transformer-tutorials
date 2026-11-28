@@ -8,7 +8,8 @@
 //!
 //! `cargo test` runs a few quick seeds. The heavier variant is ignored:
 //! `cargo test --test model -- --ignored`. Set `LEDGER_MODEL_SEED` to replay
-//! one seed.
+//! one seed. `model_snapshot_restore_encrypted` runs the same model against
+//! encrypted repositories (REQUIREMENTS.md §12).
 
 mod common;
 
@@ -281,6 +282,10 @@ fn snap(repo: &mut Repo, msg: &str) -> ObjectId {
 }
 
 fn run_seed(seed: u64, steps: usize) {
+    run_seed_with(seed, steps, false)
+}
+
+fn run_seed_with(seed: u64, steps: usize, encrypted: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("folder");
     let outside = tmp.path().join("outside");
@@ -294,7 +299,14 @@ fn run_seed(seed: u64, steps: usize) {
         w.mutate(&mut rng);
     }
 
-    let mut repo = Repo::init(&root).unwrap();
+    let mut repo = if encrypted {
+        let kdf = ledger_core::keys::KdfParams::insecure_for_tests();
+        let repo = Repo::init_encrypted(&root, "model passphrase", kdf).unwrap().0;
+        assert!(repo.is_encrypted());
+        repo
+    } else {
+        Repo::init(&root).unwrap()
+    };
     let mut history: Vec<(ObjectId, State)> = vec![(snap(&mut repo, "initial"), capture(&root))];
     for step in 0..steps {
         let ctx = format!("seed {seed} step {step}");
@@ -366,6 +378,13 @@ fn model_snapshot_restore_quick() {
     }
     if std::env::var("LEDGER_MODEL_SEED").is_err() {
         assert!(DELTA_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > 0, "no seed exercised delta chunks");
+    }
+}
+
+#[test]
+fn model_snapshot_restore_encrypted() {
+    for seed in seeds(100..103) {
+        run_seed_with(seed, 25, true);
     }
 }
 

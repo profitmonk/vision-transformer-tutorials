@@ -16,6 +16,7 @@ humantime.workspace = true
 libc.workspace = true
 signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 ledger-core = { path = "../ledger-core" }
+rpassword.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

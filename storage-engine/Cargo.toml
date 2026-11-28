@@ -26,6 +26,32 @@ walkdir = "2"
 zstd = "0.13"
 notify = "8"
 unicode-normalization = "0.1"
+# Encryption at rest (RustCrypto; see crates/ledger-core/src/crypto.rs for the choice).
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+chacha20 = "0.9.1"
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "0.2"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+rpassword = "7"
 
 [profile.release]
 debug = 1
+
+# Argon2id with the default 64 MiB cost takes seconds unoptimized; tests and
+# debug CLI runs unlock encrypted repositories often.
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.universal-hash]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3

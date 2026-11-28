@@ -3,9 +3,10 @@ use clap::{Parser, Subcommand};
 use ledger_core::diff::{diff_trees, summarize, Summary};
 use ledger_core::objects::{Author, EntryKind};
 use ledger_core::platform::{self, PlaceholderRecord};
-use ledger_core::repo::{InitOptions, Repo, SnapshotOptions, StorePlacement};
+use ledger_core::repo::{EncryptOptions, InitOptions, Repo, SnapshotOptions, StorePlacement};
 use ledger_core::restore::{restore, RestoreOptions};
 use ledger_core::gc::{gc, GcOptions};
+use ledger_core::keys::{self, KdfParams, Unlock};
 use ledger_core::{session, verify};
 use notify::{RecursiveMode, Watcher};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -48,12 +49,21 @@ enum Cmd {
         /// macOS: exclude the store from Time Machine backups (default: backed up).
         #[arg(long)]
         exclude_from_time_machine: bool,
+        /// Encrypt the repository (passphrase from LEDGER_PASSPHRASE or a prompt).
+        /// A recovery key is printed once.
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Reconnect a folder to its external store (after moving it to another disk).
     Attach {
         #[arg(long, value_name = "DIR")]
         store: PathBuf,
         path: Option<PathBuf>,
+    },
+    /// Manage the keys of an encrypted repository.
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
     },
     /// Take a snapshot now.
     Snapshot {
@@ -164,6 +174,28 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 20)]
         limit: usize,
     },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Change the passphrase (unlock with the current one, or with
+    /// LEDGER_RECOVERY_KEY; the new one comes from LEDGER_NEW_PASSPHRASE or a prompt).
+    Passwd,
+    /// Show whether the repository is encrypted.
+    Status,
+}
+
+/// A new passphrase: `env` if set, else prompted twice.
+fn new_passphrase(env: &str) -> Result<String> {
+    if let Ok(p) = std::env::var(env) {
+        return Ok(p);
+    }
+    let a = rpassword::prompt_password("New passphrase: ").context("reading the passphrase (or set the environment variable)")?;
+    let b = rpassword::prompt_password("Repeat the passphrase: ")?;
+    if a != b {
+        bail!("the passphrases do not match");
+    }
+    Ok(a)
 }
 
 fn human(n: u64) -> String {
@@ -312,14 +344,24 @@ fn repo_paths(repo: &Repo, dir: &Path, paths: Vec<PathBuf>) -> Result<Vec<PathBu
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let dir = cli.dir;
-    if let Cmd::Init { path, store, store_inside, exclude_from_time_machine } = &cli.cmd {
+    if let Cmd::Init { path, store, store_inside, exclude_from_time_machine, encrypt } = &cli.cmd {
         let p = path.clone().unwrap_or_else(|| dir.clone());
         let placement = match (store, store_inside) {
             (Some(d), _) => StorePlacement::External(d.clone()),
             (None, true) => StorePlacement::Inside,
             (None, false) => StorePlacement::Auto,
         };
-        let (mut repo, report) = Repo::init_with(&p, &InitOptions { placement, ..Default::default() })?;
+        let encryption = if *encrypt {
+            Some(EncryptOptions { passphrase: new_passphrase(keys::PASSPHRASE_ENV)?, kdf: KdfParams::default() })
+        } else {
+            None
+        };
+        let (mut repo, report) = Repo::init_with(&p, &InitOptions { placement, encryption, ..Default::default() })?;
+        if let Some(key) = &report.recovery_key {
+            // ENC-6: shown once, never stored.
+            println!("Encrypted repository. Recovery key (shown only once; store it somewhere safe):\n\n    {}\n", key.0.as_str());
+            println!("Without the passphrase or this key, the snapshots cannot be recovered by anyone.");
+        }
         if let (Some(s), true) = (&report.sync, report.external) {
             println!("{}.", s.describe());
             println!(
@@ -360,6 +402,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let mut repo = Repo::open(&dir)?;
     match cli.cmd {
         Cmd::Init { .. } | Cmd::Attach { .. } | Cmd::Run { .. } => unreachable!(),
+        Cmd::Key { cmd: KeyCmd::Status } => {
+            if repo.is_encrypted() {
+                println!("Encrypted (XChaCha20-Poly1305, keyed BLAKE3 IDs; master key wrapped in .ledger/keys).");
+            } else {
+                println!("Not encrypted.");
+            }
+        }
+        Cmd::Key { cmd: KeyCmd::Passwd } => {
+            if !repo.is_encrypted() {
+                bail!("this repository is not encrypted");
+            }
+            let new = new_passphrase("LEDGER_NEW_PASSPHRASE")?;
+            repo.change_passphrase(&Unlock::Auto, &new, KdfParams::default())?;
+            println!("Passphrase changed. The recovery key still works.");
+        }
         Cmd::Snapshot { message, allow_empty } => {
             let mut o = SnapshotOptions::new(message, Author::human(user_name()));
             o.allow_empty = allow_empty;
@@ -614,7 +671,15 @@ fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoin
     // Caught signals (unlike ignored ones) are reset on exec, so the command
     // keeps its default signal behaviour.
     let mut signals = SignalsInfo::<WithOrigin>::new([SIGINT, SIGTERM, SIGHUP]).context("installing signal handlers")?;
-    let mut child = match std::process::Command::new(&command[0]).args(&command[1..]).current_dir(dir).spawn() {
+    // The command (an agent) must not inherit the repository's secrets.
+    let mut child = match std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(dir)
+        .env_remove(keys::PASSPHRASE_ENV)
+        .env_remove(keys::RECOVERY_ENV)
+        .env_remove("LEDGER_NEW_PASSPHRASE")
+        .spawn()
+    {
         Ok(c) => c,
         Err(e) => {
             // Don't leave a session "running" for a command that never ran.
@@ -691,6 +756,8 @@ fn run_session(dir: &Path, name: Option<String>, command: Vec<String>, checkpoin
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Encrypted repositories without LEDGER_PASSPHRASE ask on the terminal.
+    keys::set_prompt(|p| rpassword::prompt_password(p).context("reading the passphrase (or set LEDGER_PASSPHRASE)"));
     // Read-only commands behave like other Unix tools when their output pipe
     // closes (`ledger log | head`): exit quietly instead of panicking in
     // `println!`. Commands that change the repository keep SIGPIPE ignored,

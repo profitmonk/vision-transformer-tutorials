@@ -123,7 +123,7 @@ fn store_inside_a_synced_folder_is_refused_on_another_machine() {
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("a"), b"a").unwrap();
     let (mac_a, mac_b) = (t.path().join("mac-a"), t.path().join("mac-b"));
-    let opts = InitOptions { placement: StorePlacement::Inside, data_dir: Some(mac_a.clone()), sync: icloud(&root) };
+    let opts = InitOptions { placement: StorePlacement::Inside, data_dir: Some(mac_a.clone()), sync: icloud(&root), encryption: None };
     let (repo, report) = Repo::init_with(&root, &opts).unwrap();
     assert!(!report.external && !report.warnings.is_empty());
     assert_eq!(repo.ledger_dir(), root.join(".ledger"));
@@ -160,7 +160,7 @@ fn bad_external_store_locations_are_refused() {
     let t = tempfile::tempdir().unwrap();
     let (root, data) = (t.path().join("f"), t.path().join("data"));
     fs::create_dir_all(&root).unwrap();
-    let ext = |d: PathBuf| InitOptions { placement: StorePlacement::External(Some(d)), data_dir: Some(data.clone()), sync: Some(None) };
+    let ext = |d: PathBuf| InitOptions { placement: StorePlacement::External(Some(d)), data_dir: Some(data.clone()), sync: Some(None), encryption: None };
     // Inside the folder (it would be snapshotted).
     assert!(Repo::init_with(&root, &ext(root.join("store"))).is_err());
     // Not empty.
@@ -541,4 +541,50 @@ fn conflict_copies_are_ordinary_files_with_an_informational_hint() {
     assert!(hints.iter().any(|h| h.starts_with("budget (Ann")));
     // Ledger did nothing to them.
     assert!(root.join("report 2.docx").exists());
+}
+
+/// Encryption and external stores together (added when the two features
+/// merged): `ledger init --encrypt` in an iCloud folder puts an encrypted
+/// store outside the folder, it reopens only with the passphrase, and
+/// nothing readable lands in the folder or the store.
+#[test]
+fn encrypted_external_store_for_a_synced_folder() {
+    use ledger_core::keys::{KdfParams, Unlock};
+    use ledger_core::repo::EncryptOptions;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("iCloud Drive/project");
+    let data = t.path().join("data");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("secret-plan.txt"), b"launch the falcon programme on tuesday").unwrap();
+    let opts = InitOptions {
+        data_dir: Some(data.clone()),
+        sync: icloud(&root),
+        encryption: Some(EncryptOptions { passphrase: "pass phrase".into(), kdf: KdfParams::insecure_for_tests() }),
+        ..Default::default()
+    };
+    let (mut repo, report) = Repo::init_with(&root, &opts).unwrap();
+    assert!(report.external, "a synced folder gets an external store");
+    assert!(report.recovery_key.is_some(), "an encrypted init returns a recovery key to show once");
+    assert!(repo.is_encrypted());
+    assert!(!root.join(".ledger").exists(), "nothing is added to the synced folder");
+    let c = snap(&mut repo, "one").commit.unwrap();
+    let store = repo.ledger_dir();
+    drop(repo);
+
+    // No plaintext name or content anywhere in the store.
+    for e in walkdir::WalkDir::new(&store).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+        if e.file_name() == "meta.db" || e.file_name().to_string_lossy().starts_with("meta.db") {
+            continue; // local metadata is plaintext by design (L-13)
+        }
+        let bytes = fs::read(e.path()).unwrap();
+        for needle in [&b"falcon programme"[..], b"secret-plan"] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle), "{} leaks {:?}", e.path().display(), needle);
+        }
+    }
+
+    assert!(Repo::open_in(&root, Some(&data), &Unlock::passphrase("wrong")).is_err());
+    let repo = Repo::open_in(&root, Some(&data), &Unlock::passphrase("pass phrase")).unwrap();
+    assert_eq!(repo.ledger_dir(), store);
+    assert!(repo.read_commit(&c).is_ok());
+    ledger_core::verify::verify(&repo).unwrap();
 }

@@ -4,6 +4,12 @@
 //!   standard BLAKE3 root and Bao outboards can verify byte ranges against it.
 //! * Structured objects (manifest, tree, commit): `BLAKE3(kind_byte ‖ cbor)`.
 //!
+//! * Encrypted repositories (specs/formats.md §10): the same computations in
+//!   BLAKE3 *keyed* mode under the repository's `id_key`, so equal content in
+//!   two repositories has unrelated IDs and IDs reveal nothing without the key.
+//!   Chunks still have no domain prefix: the keyed root is what keyed Bao
+//!   outboards verify against.
+//!
 //! Text form: `<prefix>_<base32-lowercase, no padding>`, e.g. `k_…` for commits.
 
 use anyhow::{anyhow, bail, Result};
@@ -58,8 +64,25 @@ impl ObjectId {
 
     /// ID of a structured object: BLAKE3 of the kind byte followed by its encoding.
     pub fn for_object(kind: Kind, encoded: &[u8]) -> Self {
+        Self::for_object_keyed(None, kind, encoded)
+    }
+
+    /// Chunk ID in a repository with ID key `key` (keyed BLAKE3 of the
+    /// plaintext), or the plain [`Self::for_chunk`] ID if `key` is None.
+    pub fn for_chunk_keyed(key: Option<&[u8; 32]>, plaintext: &[u8]) -> Self {
+        match key {
+            None => Self::for_chunk(plaintext),
+            Some(k) => Self::new(Kind::Chunk, *blake3::keyed_hash(k, plaintext).as_bytes()),
+        }
+    }
+
+    /// Structured-object ID, keyed by `key` when the repository is encrypted.
+    pub fn for_object_keyed(key: Option<&[u8; 32]>, kind: Kind, encoded: &[u8]) -> Self {
         assert!(kind != Kind::Chunk, "chunks use for_chunk");
-        let mut h = blake3::Hasher::new();
+        let mut h = match key {
+            None => blake3::Hasher::new(),
+            Some(k) => blake3::Hasher::new_keyed(k),
+        };
         h.update(&[kind as u8]);
         h.update(encoded);
         Self::new(kind, *h.finalize().as_bytes())

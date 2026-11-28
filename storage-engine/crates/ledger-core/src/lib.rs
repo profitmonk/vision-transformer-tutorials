@@ -3,11 +3,13 @@
 //! See `ARCHITECTURE.md` and `specs/formats.md` in the repository root.
 
 pub mod chunker;
+pub mod crypto;
 pub mod delta;
 pub mod diff;
 pub mod frame;
 pub mod gc;
 pub mod id;
+pub mod keys;
 pub mod meta;
 pub mod location;
 pub mod objects;

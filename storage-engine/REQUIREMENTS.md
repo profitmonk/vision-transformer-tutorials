@@ -169,17 +169,17 @@ These requirements exist because Ledger will run on folders that other software 
 
 ## 12. Encryption (ENC)
 
-All planned; the design is in `ARCHITECTURE.md` §9.
+Optional per repository (`ledger init --encrypt`). Design: `ARCHITECTURE.md` §9; bytes, nonce scheme, key file and vectors: `specs/formats.md` §11; code: `crypto.rs`, `keys.rs`. Tests are in `tests/encryption.rs` unless noted.
 
-| ID | Requirement | Status |
-|---|---|---|
-| ENC-1 | With encryption on, the backend MUST see only ciphertext, keyed object IDs and frame lengths. It MUST NOT see plaintext, file names, directory structure or unkeyed hashes. What leaks (approximate sizes, access patterns) MUST be documented. | ⏳ |
-| ENC-2 | Every encrypted frame MUST be authenticated (AEAD). Any modification MUST fail decryption. Nonces MUST never repeat under one key. | ⏳ |
-| ENC-3 | The repository master key MUST be random (256-bit) and MUST NOT be written to disk in plaintext. It is wrapped by a passphrase (Argon2id) and/or the OS keychain (PLAT-6). | ⏳ |
-| ENC-4 | Object IDs MUST be keyed BLAKE3, so equal plaintext in different repositories has unrelated IDs. Dedup works within a repository only. | ⏳ |
-| ENC-5 | Verified range reads (INT-4) MUST work on encrypted chunks, frame by frame. | ⏳ |
-| ENC-6 | Losing all key wrappings MUST be unrecoverable by design. A recovery key MUST be offered at setup and MUST be shown only once. | ⏳ |
-| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | ⏳ |
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| ENC-1 | With encryption on, the backend MUST see only ciphertext, keyed object IDs and frame lengths. It MUST NOT see plaintext, file names, directory structure or unkeyed hashes. What leaks (approximate sizes, access patterns) MUST be documented. | T `no_plaintext_names_or_unkeyed_hashes_reach_the_store` (scans every stored byte and the key file for names, content and unkeyed hashes; an unencrypted control run finds them), `delta_chunks_compose_with_encryption` (base IDs not in clear); leaks documented in `specs/formats.md` §11.8 | ✅ |
+| ENC-2 | Every encrypted frame MUST be authenticated (AEAD). Any modification MUST fail decryption. Nonces MUST never repeat under one key. | T `tampering_any_ciphertext_byte_fails` (every byte of packed objects and headers, sampled frame bytes, frame swaps across and within chunks, outboard nodes), `crypto::seal_open_roundtrip_and_binding`; A: nonce uniqueness argument (synthetic nonces), `specs/formats.md` §11.4 and `crypto.rs` | 🟡 (nonce uniqueness by argument) |
+| ENC-3 | The repository master key MUST be random (256-bit) and MUST NOT be written to disk in plaintext. It is wrapped by a passphrase (Argon2id) and/or the OS keychain (PLAT-6). | T `keys::key_file_roundtrip_and_unlock`, `keys::tampered_wrapping_fails`, `wrong_secrets_fail_cleanly_and_recovery_key_works`; the keychain backend is planned (PLAT-6) | ✅ (passphrase) |
+| ENC-4 | Object IDs MUST be keyed BLAKE3, so equal plaintext in different repositories has unrelated IDs. Dedup works within a repository only. | T `keyed_ids_differ_across_repositories_and_dedup_within_one`, `format_vectors::encrypted_vectors` | ✅ |
+| ENC-5 | Verified range reads (INT-4) MUST work on encrypted chunks, frame by frame. | T `verified_range_reads_on_encrypted_large_chunks`, `outboard::keyed_root_matches_keyed_blake3_and_verifies_ranges` | ✅ |
+| ENC-6 | Losing all key wrappings MUST be unrecoverable by design. A recovery key MUST be offered at setup and MUST be shown only once. | T `wrong_secrets_fail_cleanly_and_recovery_key_works`, CLI `init_encrypt_snapshot_unlock_and_change_passphrase`; A: the recovery key is printed by `init` only and never stored | ✅ |
+| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | Commits, trees and manifests are encrypted objects (T `encrypted_repository_roundtrip_and_reopen`); `RepoKeys::seal_blob` for refs and events (T `crypto::blobs_roundtrip_and_bind_context`) awaits sync, which does not exist yet; `meta.db` stays local and plaintext (L-13) | 🟡 |
 
 ## 13. Sync (SYNC)
 
@@ -227,6 +227,7 @@ All planned; the design is in `ARCHITECTURE.md` §10.
 | L-10 | Whether iCloud "Desktop & Documents" is on is a heuristic (an entry for Desktop/Documents in iCloud Drive). If it can't be confirmed, `~/Desktop` and `~/Documents` count as possibly synced, so their stores go outside the folder. `LEDGER_ICLOUD_DESKTOP_DOCUMENTS=0/1` overrides. |
 | L-11 | The filename-rules probe (RES-10) checks one directory, the store's `tmp` or the folder root. A different filesystem mounted inside the folder, or ext4 per-directory case folding, is not probed separately; a created name that the filesystem resolves to a different existing entry is still caught by a direct lookup. |
 | L-12 | An externally stored folder that moves to another volume (or is copied) is not found automatically: `ledger attach --store <dir>` rebinds it. Detection of moves uses `st_dev`/`st_ino`, which a reboot can change for some volumes. |
+| L-13 | Encrypted repositories protect the *store* only. `meta.db` (scan cache with file names, refs, events) stays plaintext on the device (ENC-7). The passphrase is read from `LEDGER_PASSPHRASE` or a prompt and kept in process memory while ledger runs; `ledger run` removes it from the command's environment, but a process of the same user could still read ledger's memory. Sizes and access patterns leak (`specs/formats.md` §11.8). |
 
 ## 16. Formal verification plan
 
@@ -255,9 +256,9 @@ Every model states the requirement IDs it checks. A model counterexample is a bu
 | ROB | 4 | 2 | 2 | 0 |
 | EFF | 3 | 3 | 0 | 0 |
 | PLAT | 11 | 4 | 4 | 3 |
-| ENC | 7 | 0 | 0 | 7 |
+| ENC | 7 | 5 | 2 | 0 |
 | SYNC | 8 | 0 | 0 | 8 |
 | SRCH | 6 | 0 | 0 | 6 |
-| **Total** | **81** | **39** | **18** | **24** |
+| **Total** | **81** | **44** | **20** | **17** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.
