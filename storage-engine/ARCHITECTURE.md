@@ -1,6 +1,8 @@
 # Storage Engine — Architecture
 
-Status: **Draft v0.1** · Working name: **Ledger** (engine and first product)
+Status: **Draft v0.2** · Working name: **Ledger** (engine and first product)
+
+> **v0.2 changes:** heavy-data review. Verifiable range reads with BLAKE3 tree hashing (§3.1). Chunks become sequences of independently compressed and encrypted frames (§4.1). A full compression architecture (§5.4). Location hints instead of a global location table (§5.1). The data plane never touches the metadata database (§6). Scoped dedup index (§5.5). GC at scale (§13). Integrity and provenance without a blockchain (§9.1).
 
 This document defines the core engine shared by three products:
 
@@ -84,7 +86,8 @@ Mutable state, kept only in the metadata store:
 - Encoded form: `<type-prefix>_<base32-lowercase hash>`, e.g. `c_…` chunk, `m_…` manifest, `t_…` tree, `k_…` commit.
 - **Unencrypted repositories:** `id = BLAKE3(type_byte ‖ plaintext)`.
 - **Encrypted repositories:** `id = BLAKE3-keyed(repo_id_key, type_byte ‖ plaintext)`. Dedup works within a repository but IDs reveal nothing to the storage provider or to other repositories (§9).
-- The hash covers the **plaintext before compression**, so changing compression settings never changes identity.
+- The hash covers the **plaintext before compression**, so changing compression settings never changes identity. Cold data can be recompressed harder later, or a better codec adopted, without touching a single manifest.
+- **Verifiable range reads.** BLAKE3 is internally a Merkle tree over 1 KiB blocks. For large-profile chunks the engine stores a **Bao outboard** (the interior tree hashes, about 6% of chunk size at 1 KiB granularity, or about 0.4% at 16 KiB granularity) next to the chunk. A reader fetching any byte range of a 16 MiB chunk can then verify those bytes against the chunk ID **without downloading the whole chunk**. Training data loaders and lazy mounts depend on this. It is the one hashing decision that cannot be retrofitted cheaply, so it is in v1.
 
 ### 3.2 Serialization
 
@@ -95,20 +98,31 @@ Mutable state, kept only in the metadata store:
 
 ## 4. Object formats (v1)
 
-### 4.1 Chunk frame (as stored)
+### 4.1 Stored chunk: header, frame table, frames
+
+A chunk is stored as a sequence of **independently decodable frames**. A reader can fetch, decrypt, decompress and verify any frame without touching the rest of the chunk. Without this, a 16 MiB compressed chunk would have to be fully downloaded and decompressed to read 64 KiB from its middle.
 
 ```
-magic       4 bytes   "LGC1"
-version     1 byte
-flags       1 byte    bit0 compressed, bit1 encrypted
-codec       1 byte    0 = none, 1 = zstd
-reserved    1 byte
-raw_len     u32       plaintext length
-payload     …         [zstd]( plaintext ), then [XChaCha20-Poly1305] if encrypted
-                      nonce (24 B) precedes ciphertext; tag (16 B) follows
+header
+  magic          4 B    "LGC2"
+  version        1 B
+  flags          1 B    bit0 encrypted, bit1 has_outboard
+  frame_size     u32    plaintext bytes per frame (last frame may be shorter)
+                        doc profile: frame = whole chunk; large profile: 256 KiB
+  raw_len        u64    total plaintext length
+  pipeline       var    codec chain, applied in order (see §5.4), e.g.
+                        [byte_group(2), zstd(level 3, dict d_…)]
+  frame_count    u32
+frame table      frame_count × (stored_offset u64, stored_len u32)
+frames           each = [transforms → entropy codec](plaintext slice)
+                        then, if encrypted, XChaCha20-Poly1305 per frame
+                        (nonce derived from chunk_id ‖ frame_index, tag per frame)
 ```
 
-Compression is skipped when it saves less than about 5% (already-compressed video, JPEG, zip).
+- The **pipeline is a list, not a single codec byte**, so new transforms (§5.4) never need a format change.
+- **Per-frame encryption**, not per-chunk, so encrypted data still supports random access.
+- The Bao outboard (§3.1) is stored alongside as `<chunk_id>.obao`.
+- Compression is skipped (`pipeline = []`) when a sample of the chunk shows it would save less than about 5%: already-compressed video, JPEG, zip.
 
 ### 4.2 Manifest
 
@@ -116,9 +130,13 @@ Compression is skipped when it saves less than about 5% (already-compressed vide
 { v: 1,
   size: u64,                      // total file length
   profile: "doc" | "large" | …,   // chunking profile used (§5)
-  chunks: [ [chunk_id, len], … ]  // or, for huge files:
+  chunks: [ [chunk_id, len, hint?], … ]   // or, for huge files:
   children: [ [manifest_id, len], … ] }
+
+hint = { pack: pack_id, off: u64, len: u32 }   // optional location hint (§5.1)
 ```
+
+Hints are **not part of identity**. They are excluded from the bytes hashed for the manifest ID: the ID is computed over the manifest with hints stripped, and hints travel in a sidecar. Repacking data never changes any ID.
 
 ### 4.3 Tree
 
@@ -169,8 +187,11 @@ Object stores charge per request and handle millions of tiny objects poorly. Chu
 
 - **Pack:** concatenated chunk frames up to about 64 MiB, plus a trailing index.
 - **Pack index:** sorted `(chunk_id, offset, length)` plus a footer, so one ranged GET fetches any chunk.
-- **Location map:** chunk → (pack_id, offset, len), held in the metadata store and rebuildable by scanning pack indexes.
-- Large-profile chunks are stored as individual objects, which suits ranged reads and CDNs.
+- **Locating chunks: hints first, index second.** A global chunk → location table would hold 10¹⁰ or more rows at petabyte scale and sit on every read. Instead:
+  1. Manifests carry **location hints** (§4.2), so a reader goes manifest → direct ranged GET with no lookup.
+  2. If a hint is stale (after repacking), the reader falls back to the **pack index files** in object storage, found through a small per-repository list of packs and their key ranges.
+  3. The local metadata store keeps a *cache* of locations, never the source of truth.
+- Large-profile chunks are stored as individual objects keyed by ID, so their location is computable and needs no hint. That suits ranged reads and CDNs.
 
 ### 5.2 Scan performance
 
@@ -181,6 +202,44 @@ Object stores charge per request and handle millions of tiny objects poorly. Chu
 ### 5.3 Huge files
 
 A 1 TiB file with 4 MiB chunks has about 262k chunk entries, an 8 MiB manifest. Manifests over about 1 MiB split into a two-level tree (`children`), so appending to a huge file rewrites only the last leaf manifest.
+
+### 5.4 Compression architecture
+
+Compression happens at four levels, in this order. Each is independent, so any can be improved later without a format change.
+
+| Level | What it does | Typical gain | Where |
+|---|---|---|---|
+| **1. Dedup** | Identical chunks stored once: across versions, files, devices and (unencrypted) repositories | Largest by far for versioned data: 10 snapshots of a folder cost about 1× plus the changes | Chunking (§5) |
+| **2. Transforms** | Reorder or delta-encode bytes so the entropy coder finds patterns | 10–30% extra on model weights and numeric arrays | Pipeline stage, per chunk |
+| **3. Entropy coding** | General-purpose compression | 2–5× on text, code, logs and JSON; about 1× on media | Pipeline stage, per frame |
+| **4. Derived representations** | Smaller *alternative* forms kept alongside the original: embeddings, proxies, summaries | Very large for search and preview; the original is always kept | Index layer (§10) |
+
+**Level 2, transforms (registry, extensible):**
+- `byte_group(n)`: split n-byte values into byte planes, so the high bytes of bf16/fp16/fp32 tensors (sign and exponent) group together and compress well. Hugging Face Xet reports useful gains on safetensors with this approach. Used for `*.safetensors`, `*.npy` and checkpoint shards.
+- `delta(base_chunk_id)`: XOR or subtract against a base chunk, then entropy-code. This is for **fine-tuned checkpoints**. Fine-tuning shifts nearly every weight slightly, so content-defined dedup finds almost nothing, but the difference from the base model is mostly small numbers that compress very well. Rules:
+  - The base must be in the same repository.
+  - The delta chain depth is capped at 4, as in Git, to bound read latency.
+  - GC treats bases as reachable whenever any delta references them.
+- `columnar` is **not** a transform here. Time-series sensor data (joint states, IMU, timestamps) compresses best with delta and dictionary encoding *per column*, which Parquet and Lance already do. Recommend storing robot logs in those formats rather than reimplementing them.
+
+**Level 3, entropy codec:** **zstd** throughout.
+- **Ingest uses level 1–3**, which is fast and never the bottleneck.
+- A **background recompactor** raises cold data, untouched for 30 days or more, to level 19. Chunk IDs are over plaintext, so this changes nothing visible.
+- **Trained dictionaries** for small-file-heavy repositories (JSON, logs, code) often give 2× or more over plain zstd on files under 16 KiB. Dictionaries are content-addressed objects (`d_…`) referenced from the pipeline, so a dictionary can never go missing or change underneath a chunk.
+- **Skip detection** samples the first frame. If compression saves under 5%, the chunk is stored raw.
+
+**Media (video, JPEG, audio) is never losslessly recompressed;** there is nothing to gain. The only lever for media is level 4:
+- Low-resolution **proxies** for browsing and curation.
+- **Pre-decoded tensor shards** for training (§12). These are *larger* than the source, a deliberate trade of storage for GPU time. They are derived data, so they can be deleted and regenerated at any time.
+
+**"Compressed intelligence" is level 4.** Embeddings (quantized to int8 or binary: 768 floats ≈ 3 KiB → 96 bytes binary), extracted text and summaries are derived objects keyed by source content hash. A device can carry the index for a whole repository even when it holds almost none of the data.
+
+### 5.5 Dedup index at scale
+
+Checking "do we already have this chunk?" against a single global table of every chunk ever stored doesn't scale, and leaks information across users. Dedup is therefore **scoped**:
+1. **Within the current commit's parent tree:** free, since it comes from the diff.
+2. **Within the repository:** a compact local index (an xor filter plus a sorted hash file), refreshed from pack indexes.
+3. **Across repositories** (unencrypted, same account or organisation only): a **sampled** global index that records only chunks whose hash has its low k bits zero (k ≈ 8, so about 1 in 256). When a sampled chunk matches, the engine fetches that pack's index and dedups against its neighbours too. This is the same idea Hugging Face Xet uses: neighbouring chunks usually come along together.
 
 ---
 
@@ -202,6 +261,14 @@ trait Backend {
 - **Later:** a **tiered** backend that wraps others: RAM LRU, then local NVMe, then a regional cache node, then object storage (§12).
 - Key layout: `chunks/ab/cd/<id>`, `packs/<id>.pack`, `objects/<id>` (manifests, trees, commits).
 - Objects are immutable, so caching is trivially correct: a cache hit is always valid.
+- **The data plane never touches the metadata database.** Reading a file at any scale is:
+  1. resolve the ref (once per session);
+  2. fetch the tree and manifest objects (cacheable forever);
+  3. make direct ranged GETs to chunks and packs.
+
+  No per-chunk database lookup happens on the read path, so read throughput scales with the object store and caches, not with Postgres. Writes touch the database only once per commit, for the ref compare-and-swap.
+- **Key layout spreads load.** Keys begin with hash characters, so writes and reads spread evenly across object-store partitions. S3 and others scale request rates per key prefix.
+- **Durability is delegated** to the backend (S3-class stores replicate and erasure-code internally). Caches hold no unique data. **Placement policies** can mirror a repository to a second backend or region for disaster recovery.
 
 ---
 
@@ -292,6 +359,26 @@ Account root key (from passphrase via Argon2id, or device keychain / Secure Encl
 
 The product must be honest that undo protects against **destruction**, not **leaks**.
 
+### 9.1 Integrity and provenance: why not a blockchain
+
+The guarantees we need, and how the design provides them:
+
+| Guarantee | Mechanism |
+|---|---|
+| Data hasn't been altered or corrupted | Every object is named by its hash. Any change to the bytes changes the name, and every read is verified (§3.1) |
+| A snapshot is exactly what it claims | The root hash commits to every byte beneath it (a Merkle tree) |
+| History hasn't been rewritten | The hash-chained event log (§8.2): altering any past entry breaks every later hash |
+| Who made a change | Ed25519 signatures by device, agent or person keys |
+| History can't be quietly rewritten even by us, the operator | **Anchor** the event log head into an independent, append-only **transparency log**, the technique behind Certificate Transparency and Sigstore's Rekor. Customers or auditors can verify inclusion and consistency proofs themselves |
+
+A blockchain adds one thing beyond this: **agreement among parties who don't trust each other and have no shared operator**. We don't have that problem. Every repository has a clear owner, and we only need others to be able to *detect* tampering, not to vote on history. A blockchain would cost us:
+- **Throughput and latency:** consensus is orders of magnitude slower than a compare-and-swap.
+- **Money:** per transaction fees.
+- **Privacy:** public ledgers expose metadata.
+- **The ability to delete:** GDPR erasure and retention policies conflict with an immutable public chain.
+
+**Where it could matter later:** multi-company data exchange, for example robot-data marketplaces that license datasets between companies. Even there the efficient design is the same: keep the data and logs in this system, and optionally publish a **daily root hash** to a public chain, a few cents a day, as an independent timestamp. That's a 50-line add-on, not an architectural foundation, and the format needs nothing extra to support it.
+
 ---
 
 ## 10. Index (search and intelligence)
@@ -355,6 +442,10 @@ None of this changes the formats in §3–5. It adds backends, readers and deriv
 - **GC** (mark and sweep): mark everything reachable from refs and retained commits, then delete unmarked objects older than a grace period (default 24 h, so in-flight uploads are never collected).
 - **Pack compaction:** rewrite packs that are mostly garbage.
 - GC is the only operation that deletes from backends. It runs with an exclusive lease in the metadata store.
+- **At petabyte scale a full mark pass is too slow**, with billions of objects. Two changes keep it bounded:
+  - **Incremental marking:** a tree whose ID was already marked in the previous GC epoch is not walked again, the same subtree-skipping as diff. Mark cost grows with *new* data since the last GC, not total data.
+  - **Per-pack live counts:** each pack tracks its live bytes. Compaction targets only packs below 50% live, and large-profile chunks (one object each) are deleted directly.
+- Delta bases (§5.4) and dictionaries are marked through their referencing chunks.
 
 ---
 
@@ -380,7 +471,7 @@ storage-engine/
 
 Language: **Rust** for the engine (performance, memory safety, single static binary, good FUSE, S3 and crypto libraries). **Swift** for the Mac app. **Python** bindings for ML users.
 
-Dependencies to reuse rather than reinvent: `fastcdc`, `blake3`, `zstd`, `chacha20poly1305`, `ed25519-dalek`, `ciborium` (CBOR), `rusqlite`, `opendal`, `notify` (FS events), `uniffi`.
+Dependencies to reuse rather than reinvent: `fastcdc`, `blake3`, `bao-tree` (verified ranges), `zstd`, `chacha20poly1305`, `ed25519-dalek`, `ciborium` (CBOR), `rusqlite`, `opendal`, `notify` (FS events), `uniffi`.
 
 ---
 
@@ -421,6 +512,21 @@ v1 **does** include: the local store, snapshot, checkpoints, sessions, diff with
 4. **Large files edited in place** (e.g. SQLite databases inside watched folders): snapshot them consistently or flag them as unsafe?
 5. **MCP proxy:** is recording each tool call worth the setup cost for users, or is the session boundary enough?
 6. **Licensing:** open-source the core engine (trust, adoption) and charge for the app and hosted service?
+7. **Bao granularity:** 1 KiB blocks (about 6% overhead, finest verification) or 16 KiB groups (about 0.4% overhead)? Lean: 16 KiB for the large profile, no outboard for the doc profile (whole-chunk reads).
+8. **Large-profile frame size:** 256 KiB is the proposal. It needs benchmarking against real data-loader access patterns (M6), but the frame table makes it a per-chunk choice, so it isn't a lock-in.
+9. **Delta compression for checkpoints:** how to pick the base automatically (same tensor names and shapes in the previous commit?), and when a delta isn't worth it.
+10. **Transparency log:** run our own (Trillian/Tessera-style) or anchor into a public one such as Sigstore Rekor?
+
+### Decisions that are hard to change later (the ones that must be right in v1)
+
+1. Object IDs: BLAKE3 over plaintext, keyed in encrypted mode, Bao-verifiable (§3.1).
+2. Stored chunk layout: frames, frame table, codec pipeline, per-frame AEAD (§4.1).
+3. Location hints outside identity (§4.2, §5.1).
+4. Deterministic CBOR and version bytes on every object (§3.2).
+5. Tree layout that splits large directories into prolly trees (§4.3).
+6. Event log hash chaining and signatures (§8.2).
+
+Everything else (backends, caches, codecs, dedup scope, GC strategy, index, UI) can be changed without migrating stored data.
 
 ---
 
