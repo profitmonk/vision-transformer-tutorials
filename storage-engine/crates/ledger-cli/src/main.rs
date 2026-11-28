@@ -642,7 +642,15 @@ fn fetch_cmd(repo: &mut Repo, remote: &str, a: &SyncArgs, pull: bool) -> Result<
     }
     if pull {
         let head = repo.head()?;
-        match sync::relation(repo, head, rep.tip)? {
+        let head_empty = match head {
+            Some(h) => repo.read_tree(&repo.read_commit(&h)?.tree_id())?.entries.is_empty(),
+            None => true,
+        };
+        let rel = match sync::relation(repo, head, rep.tip)? {
+            sync::Relation::Diverged if head_empty => sync::Relation::Behind,
+            r => r,
+        };
+        match rel {
             sync::Relation::Same => println!("main matches {t}."),
             sync::Relation::Ahead => println!("main is ahead of {t}: `ledger push {remote}` uploads it."),
             sync::Relation::Behind => println!(
