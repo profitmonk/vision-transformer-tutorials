@@ -18,6 +18,8 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+mod search_cmd;
+
 #[derive(Parser)]
 #[command(name = "ledger", version, about = "Snapshot folders, review what changed, undo anything.")]
 struct Cli {
@@ -38,6 +40,9 @@ enum Cmd {
         message: String,
         #[arg(long)]
         allow_empty: bool,
+        /// Afterwards, update the search index in a separate background process.
+        #[arg(long)]
+        index: bool,
     },
     /// Show changes since the last snapshot.
     Status {
@@ -85,6 +90,9 @@ enum Cmd {
         /// Checkpoint after this many seconds without file changes.
         #[arg(long, default_value_t = 2)]
         quiet_secs: u64,
+        /// After the session ends, update the search index in a separate background process.
+        #[arg(long)]
+        index: bool,
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
@@ -127,6 +135,10 @@ enum Cmd {
     },
     /// Storage usage, dedup and compression.
     Stats,
+    /// Build or update the search index (incremental; never touches the working folder).
+    Index(search_cmd::IndexArgs),
+    /// Search file contents: keywords and meaning, in HEAD or any retained snapshot.
+    Search(search_cmd::SearchArgs),
     /// Show the tamper-evident event log.
     Events {
         #[arg(short = 'n', default_value_t = 20)]
@@ -264,13 +276,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
         print_skipped(&snap.skipped);
         return Ok(ExitCode::SUCCESS);
     }
-    if let Cmd::Run { name, no_checkpoints, quiet_secs, command } = cli.cmd {
-        return run_session(&dir, name, command, !no_checkpoints, quiet_secs);
+    if let Cmd::Run { name, no_checkpoints, quiet_secs, index, command } = cli.cmd {
+        let code = run_session(&dir, name, command, !no_checkpoints, quiet_secs)?;
+        if index {
+            if let Ok(repo) = Repo::open_unlocked(&dir) {
+                search_cmd::spawn_background_index(repo.root());
+            }
+        }
+        return Ok(code);
+    }
+    // Search never takes the repository lock (SRCH-2).
+    match cli.cmd {
+        Cmd::Index(a) => return search_cmd::index_cmd(&dir, a).map(|_| ExitCode::SUCCESS),
+        Cmd::Search(a) => return search_cmd::search_cmd(&dir, a).map(|_| ExitCode::SUCCESS),
+        _ => {}
     }
     let mut repo = Repo::open(&dir)?;
     match cli.cmd {
-        Cmd::Init { .. } | Cmd::Run { .. } => unreachable!(),
-        Cmd::Snapshot { message, allow_empty } => {
+        Cmd::Init { .. } | Cmd::Run { .. } | Cmd::Index(_) | Cmd::Search(_) => unreachable!(),
+        Cmd::Snapshot { message, allow_empty, index } => {
             let mut o = SnapshotOptions::new(message, Author::human(user_name()));
             o.allow_empty = allow_empty;
             let s = repo.snapshot(&o)?;
@@ -294,6 +318,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("  {} path(s) excluded by .ledgerignore", st.ignored_by_rules);
             }
             print_skipped(&s.skipped);
+            if index {
+                search_cmd::spawn_background_index(repo.root());
+            }
         }
         Cmd::Status { limit } => {
             let head_tree = repo.head()?.map(|h| repo.read_commit(&h)).transpose()?.map(|c| c.tree_id());
@@ -455,6 +482,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "{verb} {}: {} loose objects, {} outboards, {} empty packs, {} packs compacted ({} objects moved). {} live objects.",
                 human(r.bytes_freed), r.loose_deleted, r.outboards_deleted, r.packs_deleted, r.packs_compacted, r.objects_moved, r.live_objects
             );
+            if !dry_run {
+                search_cmd::after_gc(&repo);
+            }
         }
         Cmd::Events { limit } => {
             let n = repo.meta.verify_events()?;
@@ -601,6 +631,7 @@ fn main() -> ExitCode {
             | Cmd::Verify
             | Cmd::Stats
             | Cmd::Events { .. }
+            | Cmd::Search(_)
     );
     if read_only {
         // SAFETY: restores the default disposition before any threads start.

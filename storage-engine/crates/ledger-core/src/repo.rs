@@ -394,13 +394,17 @@ impl Repo {
     }
 
     fn open_at(root: PathBuf) -> Result<Repo> {
+        Self::open_at_locked(root, true)
+    }
+
+    fn open_at_locked(root: PathBuf, locked: bool) -> Result<Repo> {
         let dir = root.join(LEDGER_DIR);
         let fmt = fs::read_to_string(dir.join("FORMAT")).unwrap_or_default();
         if fmt.trim() != "1" {
             bail!("unsupported repository format {:?} in {}", fmt.trim(), dir.display());
         }
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
-        match lock.try_lock() {
+        match if locked { lock.try_lock() } else { Ok(()) } {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
                 eprintln!("ledger: waiting for another ledger process to finish…");
@@ -427,6 +431,25 @@ impl Repo {
             cur = cur.parent().ok_or_else(|| {
                 anyhow!("not inside a ledger repository (run `ledger init` in the folder to protect)")
             })?;
+        }
+    }
+
+    /// Open the repository containing `start` *without* taking the
+    /// repository lock, for background readers such as the search indexer,
+    /// which must never delay a snapshot (SRCH-2).
+    ///
+    /// The handle MUST only be used to read objects, trees, refs and
+    /// settings. Stored objects are immutable, so a concurrent snapshot can't
+    /// change what is read; a concurrent `gc` can delete an object mid-read,
+    /// which surfaces as an ordinary read error the caller must tolerate.
+    pub fn open_unlocked(start: &Path) -> Result<Repo> {
+        let start = start.canonicalize().with_context(|| format!("{} does not exist", start.display()))?;
+        let mut cur = start.as_path();
+        loop {
+            if cur.join(LEDGER_DIR).is_dir() {
+                return Self::open_at_locked(cur.to_path_buf(), false);
+            }
+            cur = cur.parent().ok_or_else(|| anyhow!("not inside a ledger repository"))?;
         }
     }
 
