@@ -9,9 +9,9 @@ Environment: 4 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), 16087 MB RAM, kernel
 |---|---|---|---|---|---|
 | `agent-session-kubernetes` | **PASS** | 13/13 | f519a7a | 2026-11-28 | run 24.956 s, 5 commits in session |
 | `code-kubernetes-full` | **PASS** | 12/12 | f519a7a | 2026-11-28 | 26254 files / 269.8 MB; init 1.886 s (150.0 MB/s, 79.8 MB RSS); noop re-snap 0.216 s; tag→tag snap 0.786 s, rehashed 5286; disk A 108.2 MB (×2.49), +B 19.7 MB; restore 7.128 s, verify 1.851 s |
-| `code-kubernetes-src` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 26227 files / 220.0 MB; init 1.533 s (150.5 MB/s, 75.4 MB RSS); noop re-snap 0.237 s; tag→tag snap 0.721 s, rehashed 5283; disk A 61.2 MB (×3.6), +B 18.7 MB; restore 6.104 s, verify 1.864 s |
+| `code-kubernetes-src` | **PASS** | 10/10 | 93c7756+dirty | 2026-11-28 | 26227 files / 220.0 MB; init 1.483 s (155.5 MB/s, 71.8 MB RSS); noop re-snap 0.306 s; tag→tag snap 0.682 s, rehashed 5283; disk A 61.2 MB (×3.6), +B 18.7 MB; restore 2.273 s, verify 1.498 s |
 | `code-linux-full` | **PASS** | 12/12 | f519a7a | 2026-11-28 | 85771 files / 1.7 GB; init 6.827 s (259.9 MB/s, 172.3 MB RSS); noop re-snap 0.672 s; tag→tag snap 2.487 s, rehashed 12742; disk A 601.0 MB (×2.82), +B 84.7 MB; restore 12.106 s, verify 7.344 s |
-| `code-linux-src` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 85744 files / 1.4 GB; init 7.116 s (206.4 MB/s, 152.7 MB RSS); noop re-snap 0.867 s; tag→tag snap 2.295 s, rehashed 12739; disk A 314.8 MB (×4.45), +B 81.6 MB; restore 14.656 s, verify 6.351 s |
+| `code-linux-src` | **PASS** | 10/10 | 93c7756+dirty | 2026-11-28 | 85744 files / 1.4 GB; init 7.051 s (208.2 MB/s, 151.5 MB RSS); noop re-snap 0.763 s; tag→tag snap 2.156 s, rehashed 12739; disk A 314.8 MB (×4.45), +B 81.6 MB; restore 4.715 s, verify 6.564 s |
 | `code-pytorch-full` | **PASS** | 12/12 | f519a7a | 2026-11-28 | 15978 files / 314.9 MB; init 1.575 s (209.6 MB/s, 100.2 MB RSS); noop re-snap 0.165 s; tag→tag snap 0.621 s, rehashed 5062; disk A 204.4 MB (×1.54), +B 22.2 MB; restore 4.426 s, verify 1.222 s |
 | `code-pytorch-src` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 15950 files / 208.8 MB; init 1.288 s (170.0 MB/s, 69.1 MB RSS); noop re-snap 0.125 s; tag→tag snap 0.627 s, rehashed 5059; disk A 99.3 MB (×2.1), +B 21.8 MB; restore 4.684 s, verify 1.213 s |
 | `failure-enospc` | **PASS** | 8/8 | f519a7a | 2026-11-28 | snapshot on full disk: exit 1 (error); 49.6 MB of partial chunks left in .ledger (reused later) |
@@ -91,13 +91,15 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
   This is the heavy-data path (§12): one checkpoint shard, MCAP or video file is always single-core.
   Suggestion: a bounded pipeline. A reader does CDC, a rayon pool hashes and encodes chunks, and an ordered collector builds the manifest.
 
-- **F6. Restore cost scales with the tree and with whole-file size, not with the change.** 1M files: restoring 100 changed files takes 14.7 s, about two full no-op scans (the pre-restore checkpoint and the post-restore snapshot, each about 8 s) plus the writes.
+- **F6. PARTLY FIXED: Restore cost scales with the tree and with whole-file size, not with the change.** 1M files: restoring 100 changed files takes 14.7 s, about two full no-op scans (the pre-restore checkpoint and the post-restore snapshot, each about 8 s) plus the writes.
   10 GiB file: restoring a 4 KiB edit plus a 1 MiB append rewrites the whole file, taking 58–62 s at about 170 MB/s, although only 2 of 1,910 chunks differ.
   Many files: restoring the 13k-entry Linux v6.11 ↔ v6.12 change set takes 10–14 s, versus about 2 s to snapshot it. `write_file` writes serially and calls `sync_all()` per file.
   Suggestions:
   - parallel writes with one batched sync;
   - skip the post-restore rescan for paths not touched;
   - for large files, an in-place patch path that rewrites only the differing chunk ranges.
+  
+  **Partly fixed after the re-run:** restore now writes files and symlinks in parallel (each still temp → fsync → atomic rename). Linux v6.11↔v6.12 (12.7k files): 14.7 s → 4.7–6.1 s; kubernetes: 6.1 s → 2.3–2.7 s, all sha256 checks passing. Still open: the two full scans around a restore (dominant at 1M files) and whole-file rewrites of huge files.
 
 - **F7. Scan cost at 1M files: no-op re-snapshot 8.2 s, `status` 9.2 s, peak RSS about 1.3–1.45 GB.** This is linear in file count (about 0.6 s at 86k files), so the < 1 s target (§5.2) holds to about 100k files only.
   RSS is about 1.4 KB per file, from:

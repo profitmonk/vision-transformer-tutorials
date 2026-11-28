@@ -8,6 +8,7 @@ use crate::diff::{diff_trees, Change, ChangeKind};
 use crate::id::ObjectId;
 use crate::objects::{Author, EntryKind, TreeEntry};
 use crate::repo::{IgnoreRules, Repo, SnapshotOptions};
+use crate::store::ObjectStore;
 use anyhow::{bail, Context, Result};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -60,7 +61,7 @@ fn set_mtime(p: &Path, e: &TreeEntry) -> Result<()> {
     Ok(())
 }
 
-fn write_file(repo: &Repo, e: &TreeEntry, dest: &Path) -> Result<()> {
+fn write_file(store: &ObjectStore, ledger_dir: &Path, e: &TreeEntry, dest: &Path) -> Result<()> {
     let manifest = e.object_id().context("file entry without manifest")?;
     let dir = dest.parent().context("destination has no parent")?;
     fs::create_dir_all(dir)?;
@@ -68,7 +69,7 @@ fn write_file(repo: &Repo, e: &TreeEntry, dest: &Path) -> Result<()> {
     // user's folder (and nothing a snapshot would record). A rename can't
     // cross filesystems, so if `dest` is on another mount, stage beside it.
     let name = format!(".ledger-restore-{}-{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed));
-    let staging = repo.ledger_dir().join("tmp");
+    let staging = ledger_dir.join("tmp");
     let same_fs = |a: &Path, b: &Path| match (fs::metadata(a), fs::metadata(b)) {
         (Ok(x), Ok(y)) => x.dev() == y.dev(),
         _ => false,
@@ -81,7 +82,7 @@ fn write_file(repo: &Repo, e: &TreeEntry, dest: &Path) -> Result<()> {
     let res = (|| -> Result<()> {
         let f = fs::File::create(&tmp)?;
         let mut w = BufWriter::new(f);
-        repo.write_file_content(&manifest, &mut w)?;
+        crate::repo::write_file_content(store, &manifest, &mut w)?;
         let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(e.mode))?;
@@ -111,34 +112,47 @@ pub fn apply_changes(repo: &Repo, changes: &[Change]) -> Result<usize> {
 
     let mut creations: Vec<&Change> = changes.iter().filter(|c| c.new.is_some()).collect();
     creations.sort_by_key(depth);
-    for c in &creations {
+    // Directories first, shallowest first (owner-writable until the end, so
+    // their contents can be written).
+    for c in creations.iter().filter(|c| c.new.as_ref().is_some_and(|e| e.kind == EntryKind::Dir)) {
         let e = c.new.as_ref().unwrap();
         let p = root.join(&c.path);
-        match e.kind {
-            EntryKind::Dir => {
-                fs::create_dir_all(&p)?;
-                fs::set_permissions(&p, fs::Permissions::from_mode(e.mode | 0o700))?;
-            }
-            EntryKind::File => match c.kind {
-                // A mode change can hide an mtime change too (diff reports the
-                // most significant difference only), so restore both.
-                ChangeKind::ModeChanged => {
-                    fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?;
-                    set_mtime(&p, e)?
-                }
-                ChangeKind::MtimeOnly => set_mtime(&p, e)?,
-                _ => write_file(repo, e, &p)?,
-            },
-            EntryKind::Symlink => {
-                if let Some(parent) = p.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                remove_any(&p)?;
-                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&e.target), &p)
-                    .with_context(|| format!("creating symlink {}", p.display()))?;
-            }
-        }
+        fs::create_dir_all(&p)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(e.mode | 0o700))?;
     }
+    // Then files and symlinks, in parallel: each touches only its own path,
+    // and every file still goes temp file → fsync → atomic rename. A large
+    // change set was otherwise bound by one fsync at a time (real-data F6).
+    use rayon::prelude::*;
+    let (store, ledger_dir) = (&repo.store, repo.ledger_dir());
+    creations
+        .par_iter()
+        .filter(|c| c.new.as_ref().is_some_and(|e| e.kind != EntryKind::Dir))
+        .try_for_each(|c| -> Result<()> {
+            let e = c.new.as_ref().unwrap();
+            let p = root.join(&c.path);
+            match e.kind {
+                EntryKind::Dir => unreachable!(),
+                EntryKind::File => match c.kind {
+                    // A mode change can hide an mtime change too (diff reports the
+                    // most significant difference only), so restore both.
+                    ChangeKind::ModeChanged => {
+                        fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?;
+                        set_mtime(&p, e)
+                    }
+                    ChangeKind::MtimeOnly => set_mtime(&p, e),
+                    _ => write_file(store, &ledger_dir, e, &p),
+                },
+                EntryKind::Symlink => {
+                    if let Some(parent) = p.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    remove_any(&p)?;
+                    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&e.target), &p)
+                        .with_context(|| format!("creating symlink {}", p.display()))
+                }
+            }
+        })?;
 
     // Final directory modes, deepest first, after their contents are written.
     let mut dirs: Vec<&&Change> =

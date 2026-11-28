@@ -192,6 +192,31 @@ struct FileDone {
     stored_new: u64,
 }
 
+/// Flatten a manifest (including child manifests) into its chunk refs.
+/// Takes only the (thread-safe) store, so restores can write in parallel.
+pub(crate) fn manifest_chunks(store: &ObjectStore, id: &ObjectId) -> Result<Vec<ChunkRef>> {
+    let m = Manifest::decode(&store.get_object(id)?)?;
+    let mut out = m.chunks;
+    for c in m.children {
+        out.extend(manifest_chunks(store, &ObjectId::new(Kind::Manifest, c.hash))?);
+    }
+    Ok(out)
+}
+
+/// Stream a file's content into `w`, verifying every chunk.
+pub(crate) fn write_file_content(store: &ObjectStore, manifest: &ObjectId, w: &mut impl Write) -> Result<u64> {
+    let mut n = 0;
+    for c in manifest_chunks(store, manifest)? {
+        let data = store.get_chunk(&ObjectId::new(Kind::Chunk, c.hash))?;
+        if data.len() as u64 != c.len {
+            bail!("chunk length mismatch in {manifest}");
+        }
+        w.write_all(&data)?;
+        n += c.len;
+    }
+    Ok(n)
+}
+
 /// Store a list of chunk refs as a manifest, splitting huge files into a tree (§5.3).
 pub(crate) fn write_manifest(store: &ObjectStore, size: u64, profile: &str, refs: Vec<ChunkRef>) -> Result<ObjectId> {
     let put = |m: Manifest| store.put_object(Kind::Manifest, &m.encode());
@@ -430,26 +455,12 @@ impl Repo {
 
     /// Flatten a manifest (including child manifests) into its chunk refs.
     pub fn manifest_chunks(&self, id: &ObjectId) -> Result<Vec<ChunkRef>> {
-        let m = self.read_manifest(id)?;
-        let mut out = m.chunks;
-        for c in m.children {
-            out.extend(self.manifest_chunks(&ObjectId::new(Kind::Manifest, c.hash))?);
-        }
-        Ok(out)
+        manifest_chunks(&self.store, id)
     }
 
     /// Stream a file's content into `w`, verifying every chunk.
     pub fn write_file_content(&self, manifest: &ObjectId, w: &mut impl Write) -> Result<u64> {
-        let mut n = 0;
-        for c in self.manifest_chunks(manifest)? {
-            let data = self.store.get_chunk(&ObjectId::new(Kind::Chunk, c.hash))?;
-            if data.len() as u64 != c.len {
-                bail!("chunk length mismatch in {manifest}");
-            }
-            w.write_all(&data)?;
-            n += c.len;
-        }
-        Ok(n)
+        write_file_content(&self.store, manifest, w)
     }
 
     /// Read `len` bytes at `offset` of the file at `rel` in `commit`, verified

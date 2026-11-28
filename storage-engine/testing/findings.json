@@ -36,8 +36,8 @@
         },
         {
           "id": "F6",
-          "title": "Restore cost scales with the tree and with whole-file size, not with the change.",
-          "body": "1M files: restoring 100 changed files takes 14.7 s, about two full no-op scans (the pre-restore checkpoint and the post-restore snapshot, each about 8 s) plus the writes.\n10 GiB file: restoring a 4 KiB edit plus a 1 MiB append rewrites the whole file, taking 58–62 s at about 170 MB/s, although only 2 of 1,910 chunks differ.\nMany files: restoring the 13k-entry Linux v6.11 ↔ v6.12 change set takes 10–14 s, versus about 2 s to snapshot it. `write_file` writes serially and calls `sync_all()` per file.\nSuggestions:\n- parallel writes with one batched sync;\n- skip the post-restore rescan for paths not touched;\n- for large files, an in-place patch path that rewrites only the differing chunk ranges."
+          "title": "PARTLY FIXED: Restore cost scales with the tree and with whole-file size, not with the change.",
+          "body": "1M files: restoring 100 changed files takes 14.7 s, about two full no-op scans (the pre-restore checkpoint and the post-restore snapshot, each about 8 s) plus the writes.\n10 GiB file: restoring a 4 KiB edit plus a 1 MiB append rewrites the whole file, taking 58–62 s at about 170 MB/s, although only 2 of 1,910 chunks differ.\nMany files: restoring the 13k-entry Linux v6.11 ↔ v6.12 change set takes 10–14 s, versus about 2 s to snapshot it. `write_file` writes serially and calls `sync_all()` per file.\nSuggestions:\n- parallel writes with one batched sync;\n- skip the post-restore rescan for paths not touched;\n- for large files, an in-place patch path that rewrites only the differing chunk ranges.\n\n**Partly fixed after the re-run:** restore now writes files and symlinks in parallel (each still temp → fsync → atomic rename). Linux v6.11↔v6.12 (12.7k files): 14.7 s → 4.7–6.1 s; kubernetes: 6.1 s → 2.3–2.7 s, all sha256 checks passing. Still open: the two full scans around a restore (dominant at 1M files) and whole-file rewrites of huge files."
         },
         {
           "id": "F7",
