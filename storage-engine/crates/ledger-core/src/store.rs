@@ -308,11 +308,23 @@ impl ObjectStore {
         let footer = self.backend.get_range(&l.key, l.size - PACK_FOOTER_LEN as u64, PACK_FOOTER_LEN as u64)?;
         let index_offset = u64::from_le_bytes(footer[0..8].try_into()?);
         let index_len = u32::from_le_bytes(footer[8..12].try_into()?) as u64;
-        if index_offset + index_len + PACK_FOOTER_LEN as u64 != l.size {
+        let consistent = index_offset
+            .checked_add(index_len + PACK_FOOTER_LEN as u64)
+            .is_some_and(|end| end == l.size && index_offset >= PACK_HEADER_LEN as u64);
+        if !consistent {
             bail!("pack index offset is inconsistent with file size");
         }
         let index = self.backend.get_range(&l.key, index_offset, index_len)?;
         let entries = parse_pack_index(&footer, &index)?;
+        // The index checksum only proves the index is intact, not that its
+        // entries are sane: an entry outside the data region would later make
+        // a read allocate up to 4 GiB or fail confusingly.
+        if let Some((id, off, len)) = entries
+            .iter()
+            .find(|(_, off, len)| *off < PACK_HEADER_LEN as u64 || off + *len as u64 > index_offset)
+        {
+            bail!("pack index entry {id} ({len} bytes at {off}) lies outside the pack's data");
+        }
         Ok(PackInfo { key: l.key.clone(), size: l.size, modified: l.modified, entries })
     }
 

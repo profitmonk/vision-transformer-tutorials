@@ -10,6 +10,7 @@ use crate::objects::{Author, EntryKind, TreeEntry};
 use crate::repo::{Repo, SnapshotOptions};
 use anyhow::{bail, Context, Result};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::io::BufWriter;
 use std::os::unix::ffi::OsStrExt;
@@ -103,7 +104,12 @@ pub fn apply_changes(repo: &Repo, changes: &[Change]) -> Result<usize> {
                 fs::set_permissions(&p, fs::Permissions::from_mode(e.mode | 0o700))?;
             }
             EntryKind::File => match c.kind {
-                ChangeKind::ModeChanged => fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?,
+                // A mode change can hide an mtime change too (diff reports the
+                // most significant difference only), so restore both.
+                ChangeKind::ModeChanged => {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?;
+                    set_mtime(&p, e)?
+                }
                 ChangeKind::MtimeOnly => set_mtime(&p, e)?,
                 _ => write_file(repo, e, &p)?,
             },
@@ -133,6 +139,31 @@ fn path_selected(paths: &[PathBuf], p: &Path) -> bool {
     paths.is_empty() || paths.iter().any(|sel| p == sel || p.starts_with(sel))
 }
 
+/// The changes a restore of `paths` applies: those at or under a selected
+/// path, plus the changes that turn a selected path's ancestors back into
+/// directories. Without the latter, a parent that is now missing would be
+/// recreated with default permissions, and a parent that is now a symlink
+/// would be written *through*, putting files outside the folder.
+fn select_changes(changes: Vec<Change>, paths: &[PathBuf]) -> Vec<Change> {
+    if paths.is_empty() {
+        return changes;
+    }
+    let needed: HashSet<PathBuf> = changes
+        .iter()
+        .filter(|c| c.new.is_some() && path_selected(paths, &c.path))
+        .flat_map(|c| c.path.ancestors().skip(1).map(Path::to_path_buf))
+        .collect();
+    changes
+        .into_iter()
+        .filter(|c| {
+            path_selected(paths, &c.path)
+                || (needed.contains(&c.path)
+                    && matches!(c.kind, ChangeKind::Added | ChangeKind::TypeChanged)
+                    && c.new.as_ref().is_some_and(|e| e.kind == EntryKind::Dir))
+        })
+        .collect()
+}
+
 pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome> {
     let target = repo.read_commit(&opts.target)?;
     let target_tree = target.tree_id();
@@ -149,8 +180,14 @@ pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome>
         );
     }
 
-    let mut changes = diff_trees(repo, Some(pre.tree), Some(target_tree))?;
-    changes.retain(|c| path_selected(&opts.paths, &c.path));
+    // A selected path in neither tree is almost certainly a typo or a path
+    // relative to the wrong directory; "already matches" would hide that.
+    for p in &opts.paths {
+        if repo.lookup(&target_tree, p)?.is_none() && repo.lookup(&pre.tree, p)?.is_none() {
+            bail!("{} is not in snapshot {} or in the folder", p.display(), opts.target.short());
+        }
+    }
+    let changes = select_changes(diff_trees(repo, Some(pre.tree), Some(target_tree))?, &opts.paths);
     if changes.is_empty() {
         return Ok(RestoreOutcome { checkpoint: pre.commit, commit: None, applied: 0, verified: true });
     }
