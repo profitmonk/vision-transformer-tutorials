@@ -248,3 +248,38 @@ fn delta_chunk_shared_by_a_non_tensor_file_keeps_its_base() {
     assert_eq!(content(&repo, &c, "w.tar"), tuned);
     verify::verify(&repo).unwrap();
 }
+
+/// Delta compression and verified range reads together: ranges of a delta
+/// chunk decode through the chain and still verify; delta chunks get outboards.
+#[test]
+fn verified_range_reads_on_delta_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = base_weights(WEIGHTS, 5);
+    let base = safetensors(&w, "base");
+    let tuned = safetensors(&finetune(&w, 6), "tuned");
+    fs::write(dir.path().join("model.safetensors"), &base).unwrap();
+    let mut repo = Repo::init(dir.path()).unwrap();
+    snap(&mut repo, "base");
+    fs::write(dir.path().join("model.safetensors"), &tuned).unwrap();
+    let s = snap(&mut repo, "fine-tune");
+    assert!(s.stats.chunks_delta > 0, "{:?}", s.stats);
+    let c = s.commit.unwrap();
+
+    let rel = Path::new("model.safetensors");
+    let n = tuned.len() as u64;
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..60 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let off = x % n;
+        let len = (x >> 32) % 300_000 + 1;
+        let len = len.min(n - off);
+        let got = repo.read_file_range(&c, rel, off, len).unwrap();
+        assert_eq!(got, &tuned[off as usize..(off + len) as usize], "offset {off} len {len}");
+    }
+
+    let r = verify::verify(&repo).unwrap();
+    assert_eq!(r.outboards_missing, 0, "every multi-frame chunk, delta or not, has an outboard");
+    assert!(r.outboards > 0);
+}

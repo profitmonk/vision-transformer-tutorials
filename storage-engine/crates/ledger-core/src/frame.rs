@@ -321,10 +321,28 @@ pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
     Ok(ChunkHeader { frame_size, raw_len, stages, frames, data_offset: p })
 }
 
+/// Length of the header and frame table, given at least the first
+/// `22 + pipe_len + 4` bytes of a stored chunk. Lets a reader fetch just the
+/// header of a large chunk before fetching selected frames.
+pub fn header_len(prefix: &[u8]) -> Result<usize> {
+    let pipe_len = u16::from_le_bytes(prefix.get(20..22).ok_or_else(|| anyhow!("truncated chunk"))?.try_into()?) as usize;
+    let at = 22 + pipe_len;
+    let count = u32::from_le_bytes(prefix.get(at..at + 4).ok_or_else(|| anyhow!("truncated chunk"))?.try_into()?) as usize;
+    Ok(at + 4 + count * 12)
+}
+
 impl ChunkHeader {
     /// The base chunk of a delta chunk, if this is one.
     pub fn delta_base(&self) -> Option<ObjectId> {
         delta_base_of(&self.stages)
+    }
+
+    /// Decode frame `i` from its stored bytes alone (partial reads).
+    /// Delta chunks are refused: their frames need the base's bytes, so the
+    /// object store decodes them whole through the chain instead.
+    pub fn decode_frame_bytes(&self, i: usize, stored: &[u8]) -> Result<Vec<u8>> {
+        self.refuse_delta()?;
+        unapply(stored, &self.stages, self.frame_raw_len(i), &[])
     }
 
     fn frame_raw_len(&self, i: usize) -> usize {
@@ -389,7 +407,8 @@ pub fn decode_delta_chunk(b: &[u8], base: &[u8]) -> Result<Vec<u8>> {
 
 /// Decode only the frames covering `[start, start+len)`.
 ///
-/// v1 does not yet verify partial reads; Bao outboards (§3.1) add that.
+/// Not verified: `ObjectStore::get_chunk_range_verified` checks ranges against
+/// the chunk ID using its Bao outboard (§3.1).
 pub fn decode_range(b: &[u8], start: u64, len: u64) -> Result<Vec<u8>> {
     let h = parse_header(b)?;
     h.refuse_delta()?;

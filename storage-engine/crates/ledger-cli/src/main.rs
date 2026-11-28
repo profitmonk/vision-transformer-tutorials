@@ -59,7 +59,16 @@ enum Cmd {
     /// Restore the folder, or selected paths, to a snapshot.
     Restore { commit: String, paths: Vec<PathBuf> },
     /// Print a file as it was in a snapshot.
-    Cat { commit: String, path: PathBuf },
+    Cat {
+        commit: String,
+        path: PathBuf,
+        /// Start at this byte (verified range read; only the chunks covering it are read).
+        #[arg(long)]
+        offset: Option<u64>,
+        /// Print at most this many bytes (default: to the end of the file).
+        #[arg(long)]
+        length: Option<u64>,
+    },
     /// Run a command (e.g. an AI agent) as a reviewable, undoable session.
     Run {
         #[arg(long)]
@@ -298,12 +307,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        Cmd::Cat { commit, path } => {
+        Cmd::Cat { commit, path, offset, length } => {
             let c = repo.read_commit(&repo.resolve(&commit)?)?;
             let e = repo.lookup(&c.tree_id(), &path)?.with_context(|| format!("{} not in snapshot", path.display()))?;
             match (e.kind, e.object_id()) {
-                (EntryKind::File, Some(m)) => {
+                (EntryKind::File, Some(m)) if offset.is_none() && length.is_none() => {
                     repo.write_file_content(&m, &mut std::io::stdout().lock())?;
+                }
+                (EntryKind::File, Some(m)) => {
+                    let (offset, size) = (offset.unwrap_or(0), repo.read_manifest(&m)?.size);
+                    if offset > size {
+                        bail!("--offset {offset} is past the end of {} ({size} bytes)", path.display());
+                    }
+                    let len = length.map_or(size - offset, |l| l.min(size - offset));
+                    repo.write_file_range(&m, offset, len, &mut std::io::stdout().lock())?;
                 }
                 _ => bail!("{} is not a file in that snapshot", path.display()),
             }
@@ -354,6 +371,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "OK: {} commits, {} trees, {} manifests, {} chunks ({}) verified; event log intact ({} events); {} unreachable objects.",
                 r.commits, r.trees, r.manifests, r.chunks, human(r.chunk_bytes), r.events, r.unreachable
             );
+            println!(
+                "Range-read outboards: {} consistent with their chunks{}.",
+                r.outboards,
+                if r.outboards_missing > 0 {
+                    format!("; {} older multi-frame chunks have none (range reads verify the whole chunk)", r.outboards_missing)
+                } else {
+                    String::new()
+                }
+            );
         }
         Cmd::Stats => {
             let s = verify::stats(&repo)?;
@@ -378,8 +404,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{} session(s) can no longer be undone (their start was pruned).", r.sessions_expired);
             }
             println!(
-                "{verb} {}: {} loose objects, {} empty packs, {} packs compacted ({} objects moved). {} live objects.",
-                human(r.bytes_freed), r.loose_deleted, r.packs_deleted, r.packs_compacted, r.objects_moved, r.live_objects
+                "{verb} {}: {} loose objects, {} outboards, {} empty packs, {} packs compacted ({} objects moved). {} live objects.",
+                human(r.bytes_freed), r.loose_deleted, r.outboards_deleted, r.packs_deleted, r.packs_compacted, r.objects_moved, r.live_objects
             );
         }
         Cmd::Events { limit } => {

@@ -379,6 +379,52 @@ impl Repo {
         Ok(n)
     }
 
+    /// Read `len` bytes at `offset` of the file at `rel` in `commit`, verified
+    /// against the chunk IDs (via Bao outboards where chunks have them).
+    pub fn read_file_range(&self, commit: &ObjectId, rel: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let tree = self.read_commit(commit)?.tree_id();
+        let e = self.lookup(&tree, rel)?.ok_or_else(|| anyhow!("{} not in snapshot", rel.display()))?;
+        let manifest = match (e.kind, e.object_id()) {
+            (EntryKind::File, Some(m)) => m,
+            _ => bail!("{} is not a file in that snapshot", rel.display()),
+        };
+        let mut out = Vec::with_capacity(len as usize);
+        self.write_file_range(&manifest, offset, len, &mut out)?;
+        Ok(out)
+    }
+
+    /// Stream `len` bytes at `offset` of a file's content into `w`, verified.
+    /// Only the manifests, chunk frames and outboard nodes covering the range
+    /// are read: child manifests are skipped by their lengths.
+    pub fn write_file_range(&self, manifest: &ObjectId, offset: u64, len: u64, w: &mut impl Write) -> Result<()> {
+        let m = self.read_manifest(manifest)?;
+        if offset.checked_add(len).is_none_or(|end| end > m.size) {
+            bail!("range {offset}+{len} is past the end of the file ({} bytes)", m.size);
+        }
+        let children = !m.children.is_empty();
+        let (mut pos, mut at, mut left) = (0u64, offset, len);
+        for r in if children { &m.children } else { &m.chunks } {
+            if left == 0 {
+                break;
+            }
+            if at < pos + r.len {
+                let (start, n) = (at - pos, (pos + r.len - at).min(left));
+                if children {
+                    self.write_file_range(&ObjectId::new(Kind::Manifest, r.hash), start, n, w)?;
+                } else {
+                    w.write_all(&self.store.get_chunk_range_verified(&ObjectId::new(Kind::Chunk, r.hash), start, n)?)?;
+                }
+                at += n;
+                left -= n;
+            }
+            pos += r.len;
+        }
+        if left > 0 {
+            bail!("manifest {manifest} is shorter than its recorded size");
+        }
+        Ok(())
+    }
+
     /// Find the tree entry at `rel` within `tree`.
     pub fn lookup(&self, tree: &ObjectId, rel: &Path) -> Result<Option<TreeEntry>> {
         let mut cur = *tree;
@@ -691,5 +737,32 @@ impl Repo {
         )?;
         stats.elapsed = t0.elapsed();
         Ok(Snapshot { tree, commit: Some(cid), stats, skipped })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_reads_walk_child_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        // More refs than one manifest holds, so the file gets child manifests.
+        let pieces: Vec<Vec<u8>> = (0..MANIFEST_FANOUT + 500).map(|i| format!("piece {i};").into_bytes()).collect();
+        let refs = pieces
+            .iter()
+            .map(|p| ChunkRef { hash: *repo.store.put_chunk(p, &[], None).unwrap().id.hash(), len: p.len() as u64 })
+            .collect();
+        let all = pieces.concat();
+        let m = write_manifest(&repo.store, all.len() as u64, "doc", refs).unwrap();
+        assert!(!repo.read_manifest(&m).unwrap().children.is_empty());
+        let n = all.len() as u64;
+        for (off, len) in [(0, 1), (5, 100_000), (n - 3000, 3000), (0, n), (n, 0)] {
+            let mut out = Vec::new();
+            repo.write_file_range(&m, off, len, &mut out).unwrap();
+            assert!(out == all[off as usize..(off + len) as usize], "{off}+{len}");
+        }
+        assert!(repo.write_file_range(&m, n, 1, &mut Vec::new()).is_err());
     }
 }

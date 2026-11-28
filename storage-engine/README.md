@@ -2,7 +2,7 @@
 
 A content-addressed snapshot engine. Today it does one thing for a person: **run an AI agent on a folder, see exactly what it changed, and undo it.** The same engine is designed to grow into agent workspaces and large-scale AI data (see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
 
-Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention, in-session checkpoints and delta compression for fine-tuned checkpoints.** Runs on Linux; should also run on macOS, which hasn't been tested yet.
+Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention, in-session checkpoints, delta compression for fine-tuned checkpoints and verified range reads.** Runs on Linux; should also run on macOS, which hasn't been tested yet.
 
 ## Try it
 
@@ -37,6 +37,12 @@ ledger end 3                        # close a session left running (e.g. after C
 
 Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`. Run `ledger --help` for the full list.
 
+Read part of a big file from a snapshot, verified against its hashes without reading the rest:
+
+```sh
+ledger cat HEAD data/episode_0001.mp4 --offset 1000000000 --length 65536 > clip.bin
+```
+
 Example session review:
 
 ```
@@ -70,6 +76,7 @@ Undo:  ledger undo 1    (or: ledger undo 1 <paths>…)
   - verifies the result against the target;
   - records itself as a new commit, so it can be undone.
 - **Sessions:** `run`, then `review`, then `accept` or `undo`. Undo refuses if files changed after the session ended, unless forced.
+- **Verified range reads (Bao outboards):** each multi-frame (large-profile) chunk gets a BLAKE3/Bao outboard at 16 KiB granularity (0.39% of the chunk). A byte range is verified against the chunk ID by reading only the frames that cover it and the outboard nodes on its path to the root. `Repo::read_file_range` maps a file offset through the manifests (including child manifests); `ledger cat --offset --length` uses it. Chunks without an outboard (doc profile, or written before outboards existed) are verified whole. GC deletes the outboards of dead chunks; `verify` rebuilds and compares every outboard.
 - **Hash-chained event log** that detects tampering, and `verify`, which re-hashes every reachable object.
 - **Packfiles:** objects under 1 MiB go into about 32 MiB immutable packs with a checksummed index. A damaged pack is reported, not fatal.
 - **Durable writes:** objects are fsynced before the scan cache or a ref can point at them. An exclusive repository lock prevents two processes writing at once.
@@ -117,6 +124,23 @@ Restoring the fine-tune through its delta chain is byte-identical (checked by SH
 | `gc --keep-days 0 --keep-min 2` | — | 0.7 s, pruned 5 snapshots |
 | `verify` (re-hash all 193 MB) | — | 3.4 s |
 
+**Verified range reads** (`cargo run --release --example range_bench -- <repo> <paths>…`). Data: `bench/gen.py large <dir> 512` (1 GB: 512 MiB video, 256 MiB logs, 256 MiB bf16 checkpoint, all large profile). The repository was on tmpfs because the VM's disk was full, so these are warm-cache numbers; the VM was shared with other jobs (load ~3 on 4 cores), so the ranges are from two runs (a third, under heavier load, was 15–30% slower across the board).
+
+| | video (raw frames) | logs (zstd) | bf16 checkpoint (bg+zstd) |
+|---|---|---|---|
+| Outboard size | 2.10 MB (0.39%) | 1.05 MB (0.39%) | 1.05 MB (0.39%) |
+| Random 64 KiB, unverified | 4,500–4,850 reads/s | 2,160–2,490 reads/s | 1,415–1,575 reads/s |
+| Random 64 KiB, **verified** | **4,530–4,850 reads/s** (0%) | **2,180–2,250 reads/s** (0 to −10%) | **1,450–1,580 reads/s** (0%) |
+| Random 64 KiB, verified, no outboard (whole chunk) | 248 reads/s | 143 reads/s | — |
+| Sequential 1 MiB reads, unverified | 730–750 MB/s | 650–660 MB/s | 360–420 MB/s |
+| Sequential 1 MiB reads, **verified** | **590–650 MB/s** (−14 to −19%) | **560–580 MB/s** (−12 to −15%) | **380 MB/s** (−11 to +6%) |
+| Whole file, `ledger cat` (whole-chunk verification) | 1,750–1,920 MB/s | 700–730 MB/s | 480–510 MB/s |
+
+- **Verification is nearly free for random reads.** A 64 KiB read decodes one or two 256 KiB frames (4–8× read amplification) and hashes only 64–80 KiB, so decoding dominates. Outboards make verified random reads **16–18× faster** than verifying the whole chunk.
+- **Sequential reads** pay 10–20% for hashing. Small sequential requests are slower than `cat` because each one re-reads the chunk header and decodes whole frames; a streaming reader should cache headers and read whole frames.
+- **Write cost: none measurable.** Multi-frame chunks are hashed once, by building the outboard (which yields the BLAKE3 root). First snapshot of the 1 GB: 1.77–1.90 s with outboards vs 1.77–1.88 s before.
+- Opening the commit, tree and manifests on every `read_file_range` call costs another 0–20% for 64 KiB reads; a data loader should resolve the manifest once.
+
 Compression probe (`cargo run --release --example codec_probe -- <file> [base]`):
 
 | Data | zstd(3) | byte_group(2)+zstd(3) | zstd(19) | XOR delta vs base + bg + zstd |
@@ -133,7 +157,6 @@ What this confirms:
 ## Known gaps (honest list)
 
 - **Not implemented yet:**
-  - Bao range verification;
   - encryption;
   - remote backends and sync;
   - the search index;
@@ -146,6 +169,11 @@ What this confirms:
   - chunks align on the tensor data start only for safetensors; GGUF and pickle (`.pt`, `.bin`) files align on absolute offsets, which works when base and fine-tune have headers of the same length (usual for the same architecture);
   - fixed-size chunks don't survive insertions the way content-defined ones do (rare for checkpoints);
   - a range read of a delta chunk decodes the whole chunk and its chain.
+- **Range reads:**
+  - large-profile chunks stored before outboards existed don't get one when re-snapshotted (dedup skips the write). Their range reads still verify, but read the whole chunk; `verify` counts them;
+  - 256 KiB frames make 64 KiB random reads decode 4–8× more than they return (open question 8 in `ARCHITECTURE.md`);
+  - each call re-reads the chunk header and outboard nodes; there is no header or node cache yet;
+  - outboards are one small file per chunk (4–64 KiB), not packed.
 - **GC leaves some garbage** inside packs that are still more than half live (by design). Repeated GCs reclaim it as packs thin out.
 - **Ctrl-C during `ledger run`** stops ledger along with the agent and leaves the session "running". `ledger end <id>` closes it. Signal forwarding is planned.
 - **Racy-timestamp safety:** files written less than 2 s before a snapshot are re-read on the next snapshot instead of trusted to the cache. That's correct, but it shows up as extra rehashing right after bulk writes.
@@ -157,12 +185,12 @@ What this confirms:
 ## Layout
 
 ```
-ARCHITECTURE.md        design (v0.2)
+ARCHITECTURE.md        design (v0.3)
 specs/formats.md       byte-level format spec with test vectors (frozen v1)
-crates/ledger-core     engine library: id, objects, frame, chunker, delta, store, meta,
+crates/ledger-core     engine library: id, objects, frame, chunker, delta, store, outboard, meta,
                        repo, diff, restore, session, verify, gc
 crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 57 tests: unit, end-to-end (including delta compression) and pinned format vectors.
+Tests: `cargo test` runs 71 tests: unit, end-to-end, delta compression, range reads and pinned format vectors.

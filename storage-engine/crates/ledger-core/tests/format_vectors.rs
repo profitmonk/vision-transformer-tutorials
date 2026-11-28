@@ -5,7 +5,7 @@
 
 use ledger_core::frame::{decode_delta_chunk, encode_chunk, encode_delta_chunk, Stage};
 use ledger_core::objects::{Author, ChunkRef, Commit, EntryKind, Manifest, Tree, TreeEntry};
-use ledger_core::ObjectId;
+use ledger_core::{outboard, ObjectId};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -110,6 +110,24 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
+/// 40,000 bytes: three 16 KiB groups, so two parent nodes (root, then its left child).
+fn outboard_input() -> Vec<u8> {
+    (0..40_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+#[test]
+fn outboard_layout() {
+    // The body (after the 16-byte header) is byte-identical to a bao-tree
+    // pre-order outboard with 16 KiB chunk groups (cross-checked once).
+    let d = outboard_input();
+    let (root, ob) = outboard::build(&d);
+    assert_eq!(ObjectId::for_chunk(&d).to_string(), PINNED_OUTBOARD_CHUNK_ID);
+    assert_eq!(&root, ObjectId::for_chunk(&d).hash());
+    assert_eq!(hex(&ob), PINNED_OUTBOARD);
+    // Verifying group 1 (bytes 16384..32768) needs the root and its left child.
+    assert_eq!(outboard::needed_nodes(40_000, 16_384, 32_768), vec![0, 1]);
+}
+
 #[test]
 #[ignore]
 fn print_vectors() {
@@ -125,6 +143,8 @@ fn print_vectors() {
     println!("t id    {}", sample_tree().id());
     println!("k id    {}", sample_commit().id());
     println!("frame   {}", hex(&encode_chunk(b"hello", &[Stage::Zstd(3)], None).unwrap()));
+    println!("ob id   {}", ObjectId::for_chunk(&outboard_input()));
+    println!("obao    {}", hex(&outboard::build(&outboard_input()).1));
 }
 
 const PINNED_CHUNK_HELLO: &str = "c_5khrmpntq2bjexseshc6ldklwnig56gbj23yvbxjbdcwestheahq";
@@ -139,3 +159,5 @@ const PINNED_DELTA_TARGET_ID: &str = "c_o5fgiqyhjdv5iuvdrdgemeg6vwluo53azm57purv
 const PINNED_DELTA_FRAME: &str = "4c474332010000004000000040000000000000003400838263786f72582091879ebe9cbc1b03e7d14eeb052ace3b17c666416098b545f2b070c8624bc94a826262670282647a737464030100000000000000000000001a00000028b52ffd20408d000048000000000001008000020060c39ac008";
 /// The pinned frame up to and including `frame_count` (78 bytes).
 const PINNED_DELTA_HEADER: &str = "4c474332010000004000000040000000000000003400838263786f72582091879ebe9cbc1b03e7d14eeb052ace3b17c666416098b545f2b070c8624bc94a826262670282647a7374640301000000";
+const PINNED_OUTBOARD_CHUNK_ID: &str = "c_ztjswrkeujgfb67pwje6ccupz3ocnytzjr46xcsevudddpyh6u7q";
+const PINNED_OUTBOARD: &str = "4c474f3101040000409c0000000000001e03bf3657c5076623059f21d92f2ec634dd276b07e3760625c73416f343d857083663d9bddc14d40cc2f3869e01c5bebde7632dfea165eda38af01d93d5045b5384f9b342c6cb86badedcbe662b0e980476a8db17db3cc1f13b19329749ab1f406632eceb31aa6735f072ad0554f5963f4082b5139978455b44f67732cf949d";

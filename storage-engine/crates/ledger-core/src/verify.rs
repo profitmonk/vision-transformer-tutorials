@@ -3,7 +3,7 @@
 use crate::id::{Kind, ObjectId};
 use crate::objects::EntryKind;
 use crate::repo::Repo;
-use crate::store::MIN_DELTA_CHUNK;
+use crate::store::{OutboardCheck, MIN_DELTA_CHUNK};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -18,6 +18,10 @@ pub struct VerifyReport {
     pub events: usize,
     pub packs: usize,
     pub unreachable: usize,
+    /// Chunk outboards checked against their chunk (§3.1).
+    pub outboards: usize,
+    /// Multi-frame chunks without an outboard (written before outboards existed).
+    pub outboards_missing: usize,
 }
 
 /// Retained commits: every ref back to the retention horizon (§13).
@@ -78,9 +82,17 @@ fn verify_manifest(repo: &Repo, id: &ObjectId, seen: &mut HashSet<ObjectId>, r: 
         let cid = ObjectId::new(Kind::Chunk, c.hash);
         if seen.insert(cid) {
             // For a delta chunk this decodes and hash-checks the whole chain.
-            let data = repo.store.get_chunk(&cid)?;
+            let (len, outboard) = repo.store.verify_chunk(&cid)?;
+            if len != c.len {
+                bail!("chunk length mismatch in {id}");
+            }
             r.chunks += 1;
-            r.chunk_bytes += data.len() as u64;
+            r.chunk_bytes += len;
+            match outboard {
+                OutboardCheck::Consistent => r.outboards += 1,
+                OutboardCheck::Missing => r.outboards_missing += 1,
+                OutboardCheck::NotNeeded => {}
+            }
             if c.len >= MIN_DELTA_CHUNK {
                 // Count the chain's bases as verified (and reachable) without
                 // decoding them again. As in GC, stop at a base already seen.
@@ -108,7 +120,7 @@ pub struct Stats {
     pub head_files: u64,
     /// Sum of the sizes of every retained snapshot (what full copies would cost).
     pub all_snapshots_bytes: u64,
-    /// Bytes of stored objects (packs + loose), after dedup and compression.
+    /// Bytes of stored objects (packs, loose and outboards), after dedup and compression.
     pub stored_bytes: u64,
     pub packs: usize,
     pub loose_objects: usize,
@@ -158,6 +170,7 @@ pub fn stats(repo: &Repo) -> Result<Stats> {
     let loose = repo.store.loose()?;
     s.loose_objects = loose.len();
     s.stored_bytes += loose.iter().map(|(_, l)| l.size).sum::<u64>();
+    s.stored_bytes += repo.store.outboards()?.iter().map(|(_, l)| l.size).sum::<u64>();
     for e in walkdir::WalkDir::new(repo.ledger_dir()).into_iter().flatten() {
         if let Ok(md) = e.metadata() {
             s.allocated_bytes += md.blocks() * 512;
