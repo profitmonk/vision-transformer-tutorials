@@ -1,0 +1,256 @@
+# Ledger — System Requirements
+
+Status: **v1.0 draft** · Applies to engine commit `48a85a9` and later.
+
+This document states what the system must guarantee, in numbered, testable requirements. For each requirement it says how the guarantee is verified and where it currently stands. `ARCHITECTURE.md` explains *why* the design looks the way it does; `specs/formats.md` defines the bytes. This file defines the **promises**.
+
+## 0. Conventions
+
+- **MUST / MUST NOT / SHOULD / MAY** follow RFC 2119.
+- **IDs** are stable: `AREA-n`. Never renumber; retire an ID by marking it *withdrawn*.
+- **Verification methods**:
+
+| Code | Method |
+|---|---|
+| **T** | Automated test in `cargo test` (name given) |
+| **T+** | Heavy or ignored test (`cargo test -- --ignored`) |
+| **R** | Real-data scenario in `testing/run.py` |
+| **F** | Formal model, exhaustively checked: a TLA+/TLC or Stateright model in `formal/` |
+| **K** | Bounded proof of the Rust code (Kani), or Miri for undefined behaviour |
+| **A** | Analysis or code review only (weakest; to be upgraded) |
+
+- **Status**:
+  - ✅ **verified** by at least one T/R/F/K method;
+  - 🟡 **partial**: implemented, but verification is incomplete;
+  - ⏳ **planned**: requirement accepted, not implemented;
+  - ⚠️ **known violation**: a limitation documented in §15.
+
+## 1. System model and definitions
+
+| Term | Meaning |
+|---|---|
+| **Folder** | The directory tree a repository protects (its root contains `.ledger/`). |
+| **Managed path** | A path under the folder that is not `.ledger/` at the root and is not excluded by `.ledgerignore`. |
+| **Store** | The content-addressed object store (packs, loose objects, outboards) under `.ledger/objects`. |
+| **Object** | A chunk, manifest, tree or commit, named by its ID (`specs/formats.md` §1). |
+| **Durable** | Survives power loss: written and fsynced, including the containing directory. |
+| **Closure(C)** | Commit C plus every tree, manifest, chunk, delta base and outboard reachable from it. |
+| **Ref** | A named pointer to a commit (`main`), updated only by compare-and-swap. |
+| **Retained commit** | A commit reachable from a ref without passing the retention horizon. |
+| **Live object** | An object in the closure of some retained commit. |
+| **Session** | A command run under `ledger run`, with a start commit, optional checkpoints, and an end commit. |
+| **Crash** | Process death at any instruction (SIGKILL), or power loss at any point. |
+
+The adversary model covers four things:
+1. **Arbitrary crashes.**
+2. **Arbitrary corruption** of any bytes in the store. Corruption must be *detected*, not prevented.
+3. **Concurrent ledger processes** on the same repository.
+4. **A folder whose contents change during any operation**, including a hostile agent that swaps files for symlinks, FIFOs or devices.
+
+It does **not** cover a malicious user with write access to `meta.db` (§15, L-4).
+
+---
+
+## 2. Integrity (INT)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| INT-1 | Every object returned to a caller (CLI output, restore, diff, verify) MUST have been checked against its ID: whole-chunk BLAKE3 for full reads, Bao verification for range reads. Unverified bytes MUST NOT reach a user's folder. | T `detects_corruption_in_loose_and_packed_objects`, `tampered_frame_fails_only_the_ranges_it_covers`, `tampered_outboard_fails`; K (planned) | 🟡 |
+| INT-2 | Object IDs MUST be deterministic functions of content, as specified in `specs/formats.md` §1–2. Pinned test vectors MUST NOT change without a format version bump. | T `format_vectors::*`, `tree_roundtrip_and_determinism`, `commit_roundtrip_meta_sorted` | ✅ |
+| INT-3 | Any modification, insertion or removal of an event in the log, other than truncation of the newest events, MUST be detected by `ledger verify`. | T `event_chain_detects_tampering` | ✅ (truncation: L-3) |
+| INT-4 | A range read of file F at offset o and length n MUST return exactly bytes [o, o+n) of F's content in that commit, verified. | T `random_file_ranges_match_the_original`, `verified_range_reads_on_delta_chunks`, `range_reads_walk_child_manifests`; R `robot-*` | ✅ |
+| INT-5 | `ledger verify` MUST re-hash every live object (through delta chains), check every outboard against its chunk, and report unreachable objects and damaged packs. It MUST NOT stop at the first damaged pack. | T `verify_detects_a_corrupt_outboard`, `truncated_newest_pack_degrades_gracefully` | ✅ |
+
+## 3. Durability and crash consistency (DUR)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| DUR-1 | At every instant, including after any crash, every ref MUST point to a commit whose closure is durable. | F (planned: snapshot/sync/CAS model); T `sigkill_during_snapshot_leaves_repository_consistent`; R `failure-sigkill` | 🟡 |
+| DUR-2 | A scan-cache entry MUST reference only manifests whose closure is durable. | F (planned); A (`repo.rs` step 4 ordering) | 🟡 |
+| DUR-3 | After a crash during a snapshot, the previous HEAD MUST be restorable and `verify` MUST pass. Objects written before the crash MAY remain as unreachable garbage. | T `sigkill_during_snapshot_leaves_repository_consistent`; R `failure-sigkill` | ✅ |
+| DUR-4 | Before a restore modifies any managed path, the folder's current state MUST be committed (the pre-restore checkpoint). A crash mid-restore MUST therefore be recoverable to either the pre-restore or the target state. | T `restore_is_byte_identical_and_reversible`; R `failure-sigkill` (kill-restore) | ✅ |
+| DUR-5 | GC MUST make compacted copies durable before deleting any pack that held live objects. A crash at any point in GC MUST NOT lose a live object. | F (planned: GC compaction model); T `repack_then_delete_keeps_objects` | 🟡 |
+| DUR-6 | If any store write fails (ENOSPC, EIO, permission), the snapshot MUST fail with a non-zero exit and MUST NOT move any ref or update the scan cache. | T `store_write_failure_aborts_snapshot_instead_of_skipping`; R `failure-enospc` | ✅ |
+| DUR-7 | Restored files MUST be fully written and fsynced under a temporary name before being renamed into place. A crash MUST NOT leave a truncated file under its final name. | A (`restore.rs::write_file`); power loss can't be tested here (L-6) | 🟡 |
+
+## 4. Snapshot correctness (SNAP)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| SNAP-1 | A successful snapshot MUST record, for every managed regular file, directory and symlink: content, permission bits (`& 0o7777`), symlink target, and file mtime, as observed at some instant during the snapshot. Atomicity is per file (L-1). | T `model_snapshot_restore_quick`; T+ `model_snapshot_restore_heavy` (200 seeds) | ✅ |
+| SNAP-2 | A path that cannot be read MUST NOT be recorded as deleted. Its previous version MUST be carried forward, and the path reported. | T `unreadable_file_is_kept_not_deleted`, `permission_denied_paths_are_kept_not_deleted` | ✅ |
+| SNAP-3 | FIFOs, sockets and device files MUST NOT be opened. They are reported as ignored and MUST NOT block restores. | T `fifos_and_sockets_are_ignored_not_fatal` | ✅ |
+| SNAP-4 | A snapshot MUST terminate for any folder: files growing during reads, files swapped for FIFOs, devices or symlinks, symlink loops, deep nesting. | T `churn_during_snapshot_never_hangs_or_escapes`, `file_appended_during_snapshot`, `symlink_loops_inside_the_folder`, `deep_nesting_500_levels` | ✅ |
+| SNAP-5 | A snapshot MUST NOT read through symlinks. Symlinks are recorded as links. | T `churn_during_snapshot_never_hangs_or_escapes`, model test | ✅ |
+| SNAP-6 | Files whose (inode, size, mtime, ctime, mode) are unchanged SHOULD NOT be re-read. Files modified within 2 s of the scan start MUST be re-read by the next snapshot. | T `snapshot_is_deterministic_and_incremental`; R `scale-1000k-files` | ✅ |
+| SNAP-7 | Only the root `.ledger/` is excluded. A nested `.ledger` is ordinary data. | T `nested_repository_is_protected_like_other_data` | ✅ |
+| SNAP-8 | Paths matched by the root `.ledgerignore` MUST NOT be snapshotted. The rules file itself MUST always be managed. | T `ledgerignore_excludes_paths_and_restore_never_touches_them` | ✅ |
+
+## 5. Restore and undo (RES)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| RES-1 | After a successful full restore to commit C that reports *Verified*, the managed paths MUST equal C's tree exactly: content, modes, symlink targets, file mtimes. | T `restore_is_byte_identical_and_reversible`, model tests; R `code-*`, `models-*`, `scale-*` (sha256 of every file) | ✅ |
+| RES-2 | A partial restore of paths P MUST change only paths under P, plus ancestors of P that must become directories again. | T `partial_restore_touches_only_selected_paths`, `partial_restore_recreates_parent_with_its_mode`, model test | ✅ |
+| RES-3 | Restore and undo MUST NOT create, modify or delete anything outside the folder, including through symlinks the folder contains. | T `partial_restore_does_not_write_through_symlinked_parent`, model test (outside-folder check); F/K (planned) | 🟡 |
+| RES-4 | Restore MUST be reversible: the pre-restore checkpoint (DUR-4) restores the state before the restore. | T `restore_is_byte_identical_and_reversible` | ✅ |
+| RES-5 | Restore MUST refuse to run if any managed path is unreadable, since carrying it forward could overwrite unseen data. | T (planned: explicit test); A (`restore.rs`) | 🟡 |
+| RES-6 | Restore and undo MUST NOT create, modify or delete paths excluded by the current `.ledgerignore`. | T `ledgerignore_excludes_paths_and_restore_never_touches_them` | ✅ |
+| RES-7 | Undo of session S MUST refuse, unless forced, if any selected path changed after S ended. | T `session_undo_after_rm_rf`; R `agent-session-kubernetes` | ✅ |
+| RES-8 | After a restore completes or crashes, no restore temporary files may remain under managed paths. | T (planned); A (`.ledger/tmp` staging) | 🟡 |
+| RES-9 | Restoring a path present in neither the target nor the folder MUST be an error. | T `restore_of_unknown_path_is_an_error` | ✅ |
+| RES-10 | On a case-insensitive or Unicode-normalising filesystem, a restore whose target contains two names that collide (case folding, NFC/NFD) MUST fail before writing anything, naming the colliding paths. | ⏳ | ⏳ |
+
+## 6. Sessions (SES)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| SES-1 | The session start snapshot MUST be committed before the command starts. | A; R `agent-session-kubernetes` | 🟡 |
+| SES-2 | A session MUST reach *review* when the command exits (with any status), fails to start, or ledger receives SIGINT, SIGTERM or SIGHUP. | T `ctrl_c_during_run_still_ends_the_session`, `sigterm_to_ledger_is_forwarded_and_session_ends`, `run_with_missing_command_does_not_leave_session_running` | ✅ |
+| SES-3 | Each checkpoint commit MUST restore exactly the folder state observed when it was taken. | T `checkpoints_allow_rewinding_inside_a_session`; R `agent-session-kubernetes` | ✅ |
+| SES-4 | The repository lock MUST NOT be held while the session command runs. | T `status_works_while_run_executes` | ✅ |
+| SES-5 | Review MUST flag the following (thresholds as in `diff.rs`):<br>• bulk delete: ≥20 files, or ≥5 files that are ≥25% of the folder;<br>• bulk rewrite: same thresholds;<br>• folder deleted with ≥10 files;<br>• file emptied. | T `diff_reports_changes_renames_and_flags` | ✅ |
+
+## 7. Garbage collection and retention (GC)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| GC-1 | GC MUST NOT delete any live object, delta base of a live chunk, or outboard of a live chunk. | F (planned); T `gc_removes_garbage_and_keeps_everything_reachable`, `finetune_of_same_path_is_stored_as_delta_and_survives_gc`, `delta_chunk_shared_by_a_non_tensor_file_keeps_its_base`, `gc_keeps_live_outboards_and_removes_dead_ones` | 🟡 |
+| GC-2 | Retention MUST keep:<br>• every commit newer than `keep_days`;<br>• the newest `keep_min` commits;<br>• the start commit of every session in *running* or *review*. | T `retention_prunes_old_history_but_head_restores`, `retention_never_prunes_an_open_session` | ✅ |
+| GC-3 | `gc --dry-run` MUST NOT modify the store or the metadata, apart from transiently. | T `gc_removes_garbage_and_keeps_everything_reachable` | ✅ |
+| GC-4 | GC MUST NOT delete objects, packs or outboards modified within the grace period. | A; T (planned) | 🟡 |
+| GC-5 | A session whose start commit was pruned MUST be marked *expired*, and undo MUST refuse it. | T `retention_never_prunes_an_open_session` | ✅ |
+
+## 8. Concurrency (CON)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| CON-1 | At most one ledger process MUST mutate a repository at a time. Others wait. | T `second_process_waits_for_the_lock` | ✅ |
+| CON-2 | Ref updates MUST be compare-and-swap. A lost update MUST NOT be possible. | T `cas_semantics`; F (planned) | 🟡 |
+
+## 9. Robustness against corrupt or hostile storage (ROB)
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| ROB-1 | No decoder of stored bytes (frames, delta frames, objects, pack indexes, outboards) may panic on any input. | T `*_survive_random_and_mutated_input`, `outboard_parsing_and_verification_never_panic`; K (planned) | 🟡 |
+| ROB-2 | Decoders MUST NOT allocate memory based only on length claims in the input. Objects claiming more than 2³² bytes MUST be rejected. | T `frame_header_length_claims_are_checked` (allocation-guarded); K (planned) | 🟡 |
+| ROB-3 | A damaged pack MUST be reported and skipped, never fatal. Snapshots not depending on it MUST remain restorable. | T `hostile_pack_files_are_reported_not_fatal`, `damaged_pack_index_is_reported_not_fatal`, `truncated_newest_pack_degrades_gracefully` | ✅ |
+| ROB-4 | Delta chains MUST NOT exceed 4 hops, on write or on read. | T `delta_chains_are_capped`, `readers_refuse_chains_deeper_than_the_cap` | ✅ |
+
+## 10. Efficiency (EFF): targets, not guarantees
+
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| EFF-1 | Identical chunks MUST be stored once per store. | T `put_get_verify_and_dedup`; R `models-repo-smollm-instruct` (identical 365 MB file costs 0 chunks) | ✅ |
+| EFF-2 | A delta chunk MUST be used only if it is at least 10% smaller than the same chunk without delta. | T `unrelated_tensor_file_is_not_stored_as_delta`; R `models-*` | ✅ |
+| EFF-3 | No-change re-snapshot SHOULD take under 1 s at 100k files on a 4-core machine. | R `code-linux-src` (0.6–0.9 s at 86k files) | ✅ (not at 1M: L-5) |
+
+---
+
+## 11. Platform interaction (PLAT): iCloud and other sync engines, OS services
+
+These requirements exist because Ledger will run on folders that other software also manages. Each one prevents a specific way the two can interfere ("crossed wires").
+
+| ID | Requirement | Why | Status |
+|---|---|---|---|
+| PLAT-1 | The store (`.ledger/`) MUST NOT live inside a folder synced by another engine (iCloud Drive, Desktop & Documents in iCloud, Dropbox, OneDrive, Google Drive, `~/Library/CloudStorage/*`, `~/Library/Mobile Documents/*`) unless the user explicitly overrides. Ledger MUST support keeping the store **outside** the protected folder. | iCloud would upload gigabytes of pack files. SQLite databases synced by iCloud are known to corrupt. Conflict copies ("meta 2.db") would break the store. | ⏳ |
+| PLAT-2 | A snapshot MUST NOT trigger download ("hydration") of cloud placeholder files (macOS `SF_DATALESS`, Windows cloud files). Such files MUST be recorded from their previous version, or as metadata-only, and reported. They MUST NOT be read, recorded as deleted, or restored over. | Reading an evicted file forces iCloud to download it, which can fill the disk and is slow. Treating it as deleted would make undo delete the user's cloud copy. | ⏳ |
+| PLAT-3 | A provider evicting and re-downloading a file (metadata changes, identical content) MUST NOT appear as a content change. | It would cause spurious review noise and needless rehashing. | 🟡 (diff is content-based; MtimeOnly is hidden) |
+| PLAT-4 | Ledger sync (§13) MUST refuse to sync a folder that another sync engine also manages, unless the user overrides. | Two sync engines on one folder form a write loop: Ledger restores, iCloud uploads, the other device downloads, Ledger's watcher snapshots… Conflict copies multiply. | ⏳ |
+| PLAT-5 | In a provider-managed folder, conflict copies created by the provider (e.g. `report 2.docx`) MUST be reported as ordinary new files. Ledger MUST NOT merge, rename or delete them on its own. | Ledger must never decide a sync conflict for the user. | 🟡 (A: current behaviour; T planned) |
+| PLAT-6 | Encryption keys stored in the OS keychain MUST be non-synchronizable by default (`kSecAttrSynchronizable = false`). iCloud Keychain sync is opt-in only. | Otherwise keys silently spread to every device on the Apple ID. | ⏳ |
+| PLAT-7 | The store MUST be excluded from OS indexing (Spotlight `.metadata_never_index`; Windows Search equivalent). Inclusion in OS backup (Time Machine) MUST be a documented user choice. | Spotlight indexing packs wastes CPU and could expose unencrypted content to system search. | ⏳ |
+| PLAT-8 | (= RES-10) Name collisions under case folding or Unicode normalisation MUST be detected before a restore writes anything. | Restoring a Linux snapshot onto APFS could otherwise silently overwrite one file with another. | ⏳ |
+| PLAT-9 | v1 does not record extended attributes, ACLs or resource forks. Restore MUST NOT remove extended attributes from files it doesn't rewrite. This limitation MUST be documented to users. | Avoids silently dropping Finder tags or quarantine flags on untouched files. | 🟡 (A) |
+| PLAT-10 | Changes made by a sync provider during a session are attributed to the session (L-2). Review SHOULD mark changes to files the provider reports as downloading or downloaded. | Otherwise iCloud's downloads look like the agent's work. | ⏳ |
+| PLAT-11 | The file watcher used for checkpoints MUST NOT read files, and MUST tolerate event storms from providers, by debouncing. | Watching must not hydrate files or melt the CPU during a big iCloud sync. | 🟡 (watcher reads nothing; debounce 2 s / 10 s max) |
+
+## 12. Encryption (ENC)
+
+All planned; the design is in `ARCHITECTURE.md` §9.
+
+| ID | Requirement | Status |
+|---|---|---|
+| ENC-1 | With encryption on, the backend MUST see only ciphertext, keyed object IDs and frame lengths. It MUST NOT see plaintext, file names, directory structure or unkeyed hashes. What leaks (approximate sizes, access patterns) MUST be documented. | ⏳ |
+| ENC-2 | Every encrypted frame MUST be authenticated (AEAD). Any modification MUST fail decryption. Nonces MUST never repeat under one key. | ⏳ |
+| ENC-3 | The repository master key MUST be random (256-bit) and MUST NOT be written to disk in plaintext. It is wrapped by a passphrase (Argon2id) and/or the OS keychain (PLAT-6). | ⏳ |
+| ENC-4 | Object IDs MUST be keyed BLAKE3, so equal plaintext in different repositories has unrelated IDs. Dedup works within a repository only. | ⏳ |
+| ENC-5 | Verified range reads (INT-4) MUST work on encrypted chunks, frame by frame. | ⏳ |
+| ENC-6 | Losing all key wrappings MUST be unrecoverable by design. A recovery key MUST be offered at setup and MUST be shown only once. | ⏳ |
+| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | ⏳ |
+
+## 13. Sync (SYNC)
+
+All planned; the design is in `ARCHITECTURE.md` §11.
+
+| ID | Requirement | Status |
+|---|---|---|
+| SYNC-1 | A ref MUST be updated on a receiving side only after that side holds the full closure of the new commit durably. The update is a compare-and-swap. | ⏳ (F planned) |
+| SYNC-2 | Divergent histories MUST NOT be overwritten. A failed compare-and-swap results in a fetch plus merge or branch, never a forced update. | ⏳ (F planned) |
+| SYNC-3 | Every received object MUST be verified (INT-1) before it is stored or used. | ⏳ |
+| SYNC-4 | An interrupted transfer MUST resume without re-sending objects already received and verified. | ⏳ |
+| SYNC-5 | One failing object MUST NOT block others. Failures are retried with backoff and reported with a reason. | ⏳ |
+| SYNC-6 | Sync MUST NOT modify a working folder. Applying remote state to a folder is an explicit restore or checkout, with all RES guarantees. | ⏳ |
+| SYNC-7 | The state of every in-flight object (queued, transferring, retrying with reason, failed with reason, done) MUST be observable. | ⏳ |
+| SYNC-8 | (= PLAT-4) Refuse to sync folders managed by another sync engine. | ⏳ |
+
+## 14. Search (SRCH)
+
+All planned; the design is in `ARCHITECTURE.md` §10.
+
+| ID | Requirement | Status |
+|---|---|---|
+| SRCH-1 | The index MUST be derived data keyed by content hash. It MUST be deletable and rebuildable, and restore and verify MUST NOT depend on it. | ⏳ |
+| SRCH-2 | Indexing MUST NOT run on the snapshot's critical path, and MUST NOT delay or fail a snapshot. | ⏳ |
+| SRCH-3 | Results MUST refer only to retained commits. GC MUST remove index entries for content that is no longer live. | ⏳ |
+| SRCH-4 | Search scoped to a commit ("as of C") MUST return only files present in C. | ⏳ |
+| SRCH-5 | Ignored paths MUST NOT be indexed. Encrypted repositories MUST store the index encrypted, and MUST NOT send it to a remote in plaintext. | ⏳ |
+| SRCH-6 | Indexing MUST NOT hydrate cloud placeholder files (PLAT-2). | ⏳ |
+
+---
+
+## 15. Known limitations (accepted, documented)
+
+| ID | Limitation |
+|---|---|
+| L-1 | No cross-file atomicity. A snapshot is per-file consistent, not a point-in-time image of the whole folder, because there is no filesystem snapshot. A same-size, same-mtime-tick, in-place overwrite during a read can record mixed content. The next snapshot re-reads it (ctime changes). |
+| L-2 | Session attribution is by time window. Anything that changes the folder during `ledger run` is attributed to the session, including the user and sync providers. |
+| L-3 | Truncating the newest events in the log is undetectable without external anchoring (`ARCHITECTURE.md` §9.1, transparency-log anchoring, planned). |
+| L-4 | A user with write access to `meta.db` can move refs. Integrity covers stored *objects*; ref authenticity needs signatures (format slot reserved). |
+| L-5 | Scan cost is linear in file count. At 1M files a no-change re-snapshot takes about 8–11 s, with about 1.4 KB of RAM per file. |
+| L-6 | Power-loss durability (DUR-1, DUR-7) is verified by design review and SIGKILL tests only. A true power-loss test needs a VM-level harness. |
+| L-7 | Hard links are stored and restored as independent files. Sparse files are restored dense. |
+
+## 16. Formal verification plan
+
+| Model / proof | Requirements | Tool |
+|---|---|---|
+| **Snapshot commit protocol**: object writes, fsync, scan-cache update and ref CAS, with crashes at every step and lost unsynced writes on power loss | DUR-1, DUR-2, DUR-3, DUR-6, CON-2 | TLA+/TLC (or Stateright) |
+| **GC and compaction** interleaved with crashes; the retention horizon | DUR-5, GC-1, GC-2, GC-4 | TLA+/TLC (or Stateright) |
+| **Restore protocol**: checkpoint, apply, post-snapshot, verify, with crashes | DUR-4, RES-4, RES-7 | TLA+/TLC (or Stateright) |
+| **Sync protocol**: two replicas, concurrent pushes, interrupted transfers | SYNC-1, SYNC-2, SYNC-4 | TLA+/TLC (or Stateright), once sync exists |
+| **Decoders**: frame header, pipeline, pack index, outboard node arithmetic | ROB-1, ROB-2, INT-1 (bounded) | Kani; Miri for UB |
+| **Path confinement**: restore's path handling never leaves the root | RES-3 | Kani over the path-joining helpers, plus property tests |
+
+Every model states the requirement IDs it checks. A model counterexample is a bug: it gets a test reproducing it, then a fix.
+
+## 17. Traceability summary
+
+| Area | Requirements | ✅ | 🟡 | ⏳ |
+|---|---|---|---|---|
+| INT | 5 | 4 | 1 | 0 |
+| DUR | 7 | 3 | 4 | 0 |
+| SNAP | 8 | 8 | 0 | 0 |
+| RES | 10 | 6 | 3 | 1 |
+| SES | 5 | 4 | 1 | 0 |
+| GC | 5 | 3 | 2 | 0 |
+| CON | 2 | 1 | 1 | 0 |
+| ROB | 4 | 2 | 2 | 0 |
+| EFF | 3 | 3 | 0 | 0 |
+| PLAT | 11 | 0 | 4 | 7 |
+| ENC | 7 | 0 | 0 | 7 |
+| SYNC | 8 | 0 | 0 | 8 |
+| SRCH | 6 | 0 | 0 | 6 |
+| **Total** | **81** | **34** | **18** | **29** |
+
+Update this table, and each status cell, whenever a requirement's verification changes.
