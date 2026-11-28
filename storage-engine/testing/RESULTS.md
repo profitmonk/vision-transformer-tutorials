@@ -7,23 +7,23 @@ Environment: 4 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), 16087 MB RAM, kernel
 
 | Scenario | Result | Checks | Engine | Date | Headline numbers |
 |---|---|---|---|---|---|
-| `agent-session-kubernetes` | **PASS** | 13/13 | 527f97a93a11 | 2026-11-28 | run 24.752 s, 5 commits in session |
-| `code-kubernetes-full` | **PASS** | 12/12 | 527f97a93a11 | 2026-11-28 | 26254 files / 269.8 MB; init 1.666 s (169.8 MB/s, 80.3 MB RSS); noop re-snap 0.215 s; tag→tag snap 0.704 s, rehashed 5286; disk A 108.2 MB (×2.49), +B 19.6 MB; restore 5.262 s, verify 1.548 s |
-| `code-kubernetes-src` | **PASS** | 10/10 | 527f97a93a11 | 2026-11-28 | 26227 files / 220.0 MB; init 1.385 s (166.5 MB/s, 74.6 MB RSS); noop re-snap 0.245 s; tag→tag snap 0.642 s, rehashed 5283; disk A 61.2 MB (×3.6), +B 18.7 MB; restore 4.946 s, verify 1.332 s |
-| `code-linux-full` | **PASS** | 12/12 | 527f97a93a11 | 2026-11-28 | 85771 files / 1.7 GB; init 6.247 s (284.0 MB/s, 164.8 MB RSS); noop re-snap 0.708 s; tag→tag snap 2.035 s, rehashed 12742; disk A 599.7 MB (×2.82), +B 84.7 MB; restore 14.156 s, verify 6.556 s |
-| `code-linux-src` | **PASS** | 10/10 | 527f97a93a11 | 2026-11-28 | 85744 files / 1.4 GB; init 5.566 s (263.8 MB/s, 149.3 MB RSS); noop re-snap 0.61 s; tag→tag snap 1.871 s, rehashed 12739; disk A 314.8 MB (×4.45), +B 81.6 MB; restore 10.404 s, verify 6.294 s |
-| `code-pytorch-full` | **PASS** | 12/12 | 527f97a93a11 | 2026-11-28 | 15978 files / 314.9 MB; init 1.852 s (178.3 MB/s, 140.5 MB RSS); noop re-snap 0.123 s; tag→tag snap 0.551 s, rehashed 5062; disk A 204.0 MB (×1.54), +B 22.2 MB; restore 4.378 s, verify 1.172 s |
-| `code-pytorch-src` | **PASS** | 10/10 | 527f97a93a11 | 2026-11-28 | 15950 files / 208.8 MB; init 1.449 s (151.1 MB/s, 97.6 MB RSS); noop re-snap 0.113 s; tag→tag snap 0.552 s, rehashed 5059; disk A 99.3 MB (×2.1), +B 21.8 MB; restore 5.185 s, verify 0.969 s |
-| `failure-enospc` | **FAIL** | 7/8 | 527f97a93a11 | 2026-11-28 | snapshot on full disk: exit 0 (reported as unreadable file); 49.9 MB of partial chunks left in .ledger (reused later) |
-| `failure-sigkill` | **PASS** | 7/7 | 527f97a93a11 | 2026-11-28 | kill-init runs: 3, kill-restore runs: 2 |
-| `models-qwen` | **PASS** | 12/12 | 527f97a93a11 | 2026-11-28 | base 953.3 MB → disk ×1.404 at 107.8 MB/s; finetune side-by-side ×1.413, in-place ×1.413; cat 246.0 MB/s, verify 454.8 MB/s |
-| `models-repo-smollm-instruct` | **PASS** | 5/5 | 527f97a93a11 | 2026-11-28 | 4.7 GB raw, 4.3 GB unique → disk 2.6 GB (×1.835) at 229.5 MB/s; verify 471.9 MB/s |
-| `models-smollm` | **PASS** | 12/12 | 527f97a93a11 | 2026-11-28 | base 693.4 MB → disk ×1.4 at 95.2 MB/s; finetune side-by-side ×1.403, in-place ×1.403; cat 212.5 MB/s, verify 397.6 MB/s |
-| `robot-aloha_sim_insertion` | **PASS** | 9/9 | 527f97a93a11 | 2026-11-28 | 55 files / 43.6 MB at 112.9 MB/s (×1.001); append 44.0 MB: 0.433 s, rehashed 55, +disk 44.0 MB; verify 747.8 MB/s |
-| `robot-aloha_static_coffee` | **PASS** | 9/9 | 527f97a93a11 | 2026-11-28 | 130 files / 746.2 MB at 319.5 MB/s (×1.0); append 749.5 MB: 3.054 s, rehashed 130, +disk 749.4 MB; verify 1861.2 MB/s |
-| `robot-pusht` | **PASS** | 9/9 | 527f97a93a11 | 2026-11-28 | 211 files / 4.3 MB at 11.3 MB/s (×1.12); append 4.7 MB: 0.421 s, rehashed 211, +disk 4.2 MB; verify 440.1 MB/s |
-| `scale-1000k-files` | **PASS** | 7/7 | dc4e491e103d | 2026-11-28 | init 35.542 s (28136 files/s, 1341.5 MB RSS); noop 8.16 s, 100 changed 8.303 s, verify 39.727 s; disk 1.3 GB vs raw alloc 4.3 GB |
-| `scale-10gb-file` | **PASS** | 7/7 | 527f97a93a11 | 2026-11-28 | init 73.913 s (145.3 MB/s, 91.1 MB RSS, ×1.593); edit snap 13.655 s, +3.5 MB; cat 206.3 MB/s; verify 22.181 s |
+| `agent-session-kubernetes` | **PASS** | 13/13 | f519a7a | 2026-11-28 | run 24.956 s, 5 commits in session |
+| `code-kubernetes-full` | **PASS** | 12/12 | f519a7a | 2026-11-28 | 26254 files / 269.8 MB; init 1.886 s (150.0 MB/s, 79.8 MB RSS); noop re-snap 0.216 s; tag→tag snap 0.786 s, rehashed 5286; disk A 108.2 MB (×2.49), +B 19.7 MB; restore 7.128 s, verify 1.851 s |
+| `code-kubernetes-src` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 26227 files / 220.0 MB; init 1.533 s (150.5 MB/s, 75.4 MB RSS); noop re-snap 0.237 s; tag→tag snap 0.721 s, rehashed 5283; disk A 61.2 MB (×3.6), +B 18.7 MB; restore 6.104 s, verify 1.864 s |
+| `code-linux-full` | **PASS** | 12/12 | f519a7a | 2026-11-28 | 85771 files / 1.7 GB; init 6.827 s (259.9 MB/s, 172.3 MB RSS); noop re-snap 0.672 s; tag→tag snap 2.487 s, rehashed 12742; disk A 601.0 MB (×2.82), +B 84.7 MB; restore 12.106 s, verify 7.344 s |
+| `code-linux-src` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 85744 files / 1.4 GB; init 7.116 s (206.4 MB/s, 152.7 MB RSS); noop re-snap 0.867 s; tag→tag snap 2.295 s, rehashed 12739; disk A 314.8 MB (×4.45), +B 81.6 MB; restore 14.656 s, verify 6.351 s |
+| `code-pytorch-full` | **PASS** | 12/12 | f519a7a | 2026-11-28 | 15978 files / 314.9 MB; init 1.575 s (209.6 MB/s, 100.2 MB RSS); noop re-snap 0.165 s; tag→tag snap 0.621 s, rehashed 5062; disk A 204.4 MB (×1.54), +B 22.2 MB; restore 4.426 s, verify 1.222 s |
+| `code-pytorch-src` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 15950 files / 208.8 MB; init 1.288 s (170.0 MB/s, 69.1 MB RSS); noop re-snap 0.125 s; tag→tag snap 0.627 s, rehashed 5059; disk A 99.3 MB (×2.1), +B 21.8 MB; restore 4.684 s, verify 1.213 s |
+| `failure-enospc` | **PASS** | 8/8 | f519a7a | 2026-11-28 | snapshot on full disk: exit 1 (error); 49.6 MB of partial chunks left in .ledger (reused later) |
+| `failure-sigkill` | **PASS** | 7/7 | f519a7a | 2026-11-28 | kill-init runs: 3, kill-restore runs: 2 |
+| `models-qwen` | **PASS** | 12/12 | f519a7a | 2026-11-28 | base 953.3 MB → disk ×1.397 at 109.0 MB/s; finetune side-by-side ×1.782, in-place ×1.782; cat 217.7 MB/s, verify 357.0 MB/s |
+| `models-repo-smollm-instruct` | **PASS** | 5/5 | f519a7a | 2026-11-28 | 4.7 GB raw, 4.3 GB unique → disk 2.6 GB (×1.823) at 216.6 MB/s; verify 441.0 MB/s |
+| `models-smollm` | **PASS** | 12/12 | f519a7a | 2026-11-28 | base 693.4 MB → disk ×1.393 at 107.5 MB/s; finetune side-by-side ×1.79, in-place ×1.79; cat 218.9 MB/s, verify 340.6 MB/s |
+| `robot-aloha_sim_insertion` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 55 files / 43.6 MB at 129.5 MB/s (×0.997); append 44.0 MB: 0.366 s, rehashed 55, +disk 44.2 MB; verify 598.5 MB/s |
+| `robot-aloha_static_coffee` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 130 files / 746.2 MB at 395.3 MB/s (×0.996); append 749.5 MB: 3.372 s, rehashed 130, +disk 752.7 MB; verify 1602.3 MB/s |
+| `robot-pusht` | **PASS** | 10/10 | f519a7a | 2026-11-28 | 211 files / 4.3 MB at 11.6 MB/s (×1.12); append 4.7 MB: 0.331 s, rehashed 211, +disk 4.2 MB; verify 299.9 MB/s |
+| `scale-1000k-files` | **FAIL** | 6/7 | f519a7a | 2026-11-28 | init 73.049 s (13689 files/s, 1366.8 MB RSS); noop 10.748 s, 100 changed 10.021 s, verify 53.79 s; disk 1.3 GB vs raw alloc 4.3 GB |
+| `scale-10gb-file` | **PASS** | 7/7 | f519a7a | 2026-11-28 | init 86.432 s (124.2 MB/s, 19.6 MB RSS, ×1.586); edit snap 6.415 s, +1.1 MB; cat 228.9 MB/s; verify 23.249 s |
 
 ### `code-kubernetes-full`
 - note: with .git the ledger diff also counts .git/ paths; source-tree exactness is checked by the sha256 manifests
@@ -34,17 +34,8 @@ Environment: 4 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), 16087 MB RAM, kernel
 ### `code-pytorch-full`
 - note: with .git the ledger diff also counts .git/ paths; source-tree exactness is checked by the sha256 manifests
 
-### `failure-enospc`
-- FAIL: snapshot fails with a clean error (non-zero exit, mentions space) — `"No changes since the last snapshot.\n  1 files, 60.0 MB total \u00b7 rehashed 0 files (0 B) \u00b7 0 new chunks (0 B stored) \u00b7 0 reused \u00b7 176.71ms\n  1 path(s) could not be read and were left as previously recorded:\n    data2.bin: No space left on device (os error 28)"`
-
-### `robot-aloha_sim_insertion`
-- note: range reads pending: `ledger cat --offset/--length` not available in this build
-
-### `robot-aloha_static_coffee`
-- note: range reads pending: `ledger cat --offset/--length` not available in this build
-
-### `robot-pusht`
-- note: range reads pending: `ledger cat --offset/--length` not available in this build
+### `scale-1000k-files`
+- FAIL: re-snapshot of 1M unchanged files < 10 s — `10.75`
 
 ## Findings
 
@@ -52,7 +43,7 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
 
 ### Engine bugs
 
-- **F1. A full object store is reported as an unreadable file. The snapshot exits 0 and new data is silently unprotected.** Where: `repo.rs::Repo::snapshot`, step 3. Every `Err` from `process_file` goes to `skipped` with "could not be read and were left as previously recorded". That includes write errors from `store.put_chunk`, such as ENOSPC.
+- **F1. FIXED: a full object store was reported as an unreadable file (snapshot exited 0, new data silently unprotected).** Where: `repo.rs::Repo::snapshot`, step 3. Every `Err` from `process_file` goes to `skipped` with "could not be read and were left as previously recorded". That includes write errors from `store.put_chunk`, such as ENOSPC.
   Result: a new file simply isn't in the snapshot. A modified file keeps its old version. `ledger snapshot` exits 0 and prints `No changes since the last snapshot`. `ledger status` says `No changes.` For a session checkpoint, the agent's changes are just not recorded.
   Repro on a 20 MiB tmpfs:
   ```
@@ -65,23 +56,29 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
   Automated as `failure-enospc`.
   Suggested fix: only *read-side* errors (open/read/stat of the source file) should take the skip path. Store errors should abort the snapshot with a non-zero exit, before the ref moves; a typed error from `chunk_file` would do it.
   On recovery: the partial chunks written before ENOSPC are valid. 52 MB of them were reused by the next snapshot once space was freed, and `verify` passed throughout.
+  
+  **Fixed in f519a7a.** Store write errors are now tagged (`StoreWriteError`) and abort the snapshot before any ref or scan-cache update. The re-run of `failure-enospc` passes: `ledger: error: snapshot aborted while storing data2.bin: writing to the ledger object store failed: No space left on device`. Regression test: `store_write_failure_aborts_snapshot_instead_of_skipping`. Remaining: the aborted snapshot leaves its partial objects (52 MB in the test) on the full disk until `ledger gc` runs (after the 10-minute grace period).
 
-- **F2. `restore` reported a false verification failure after a mode-only change (fixed in this branch, with a regression test).** Where: `restore.rs::apply_changes`. The `ChangeKind::ModeChanged` branch reset the permission bits but not the mtime.
+- **F2. FIXED: `restore` reported a false verification failure after a mode-only change (fixed in this branch, with a regression test).** Where: `restore.rs::apply_changes`. The `ChangeKind::ModeChanged` branch reset the permission bits but not the mtime.
   Cause: a file whose mode *and* mtime changed but whose content didn't (`chmod +x` commits do this; 10 such files between Linux v6.11 and v6.12) differed from the target in mtime only after restore. Restore then printed `WARNING: verification found differences`, although every byte matched.
   Repro: `echo hi > f; touch -d 2020-01-01 f; ledger init; chmod 755 f; touch f; ledger snapshot; ledger restore <first>`.
   Fix: also call `set_mtime` in that branch. Test: `tests/end_to_end.rs::restore_of_mode_and_mtime_change_verifies`.
 
-- **F3. An interrupted `restore` leaves `.ledger-restore-<pid>-<n>` temp files in the user's folder, and the next snapshot records them as user files.** Where: `restore.rs::write_file` creates its temp file next to the destination. Nothing removes it after SIGKILL or a crash, and `Repo::snapshot` excludes only `.ledger/` at depth 1.
+- **F3. FIXED: An interrupted `restore` leaves `.ledger-restore-<pid>-<n>` temp files in the user's folder, and the next snapshot records them as user files.** Where: `restore.rs::write_file` creates its temp file next to the destination. Nothing removes it after SIGKILL or a crash, and `Repo::snapshot` excludes only `.ledger/` at depth 1.
   Observed in `failure-sigkill`: one stray file per killed restore, and `ledger status` showed it as `1 added`.
   The folder is also left half-restored, with no record that a restore was interrupted. Re-running the restore, or restoring the pre-restore checkpoint, recovers exactly (an exact manifest after two killed restores), but nothing tells the user to do so.
   Suggestions:
   - put temp files under `.ledger/tmp/` (same filesystem, so rename is still atomic), or have the scanner skip `.ledger-restore-*`;
   - record a "restore in progress" marker in `meta.db` that `status` reports.
+  
+  **Fixed in f519a7a.** Restore stages temp files in `.ledger/tmp` (same filesystem; falls back beside the file across mounts) and clears leftovers at the start of the next restore, so an interrupted restore leaves nothing in the folder.
 
-- **F4. Every `ledger` command panics (exit 101, with a backtrace) when stdout is closed or full.** Where: `ledger-cli/src/main.rs`, which uses `println!` throughout.
+- **F4. FIXED: Every `ledger` command panics (exit 101, with a backtrace) when stdout is closed or full.** Where: `ledger-cli/src/main.rs`, which uses `println!` throughout.
   Repro: `ledger log | head -0` gives `failed printing to stdout: Broken pipe (os error 32)` and exit 101. So does `ledger stats > /dev/full`.
   This hit `ledger stats` and `ledger verify` here when the shared disk filled up.
   Suggested fix: restore default SIGPIPE handling at startup, or write through a locked `BufWriter` and treat `BrokenPipe` as success. Not fixed here, because `main.rs` is being changed in parallel.
+  
+  **Fixed in f519a7a.** Read-only commands exit quietly on a closed pipe (default SIGPIPE); any stdout write failure is reported as `ledger: error: …` with exit 1 instead of a panic.
 
 ### Performance anomalies
 
@@ -111,8 +108,12 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
   Suggestions: stream the scan cache from SQLite in path order, merged with the sorted walk. Later, the prolly-tree and incremental-marking plans.
 
 - **F8. A 4 KiB change to a 10 GiB file rehashes all 10 GiB (14.3 s to store 3.5 MB).** This is inherent to (inode, size, mtime) change detection. The engine is correct, and stores only 2 new chunks. Noted for the heavy-data path, where fs-level change tracking or an application hint could help.
+  
+  Re-run on the merged engine: the same edit now snapshots in 6.4 s (was 14.3 s) and stores 1.0 MB; the whole file is still read to detect the change.
 
 - **F9. Timing noise from other jobs.** One kubernetes `restore` took 42.9 s while another process was filling the disk; the checkout was 4× slower at the same moment. On a quiet disk it took 4.5–9.3 s (measured by hand on the same folder). Treat single timings as ±2× unless the load average is low.
+
+- **F10. `scale-1000k-files` failed only its timing check on the re-run (no-change re-snapshot 10.7 s against a 10 s limit); all correctness checks passed.** An A/B run on 200k files, back to back on the same machine, shows no regression from the merges: first snapshot 8.5 s (pre-merge binary) vs 7.4 s (merged), no-change re-snapshot 1.33–1.57 s vs 1.32–1.59 s. The slower 1M run coincided with disk contention (the harness's own sha256 manifest pass took 501 s). The underlying cost is F7: re-snapshot time is linear in file count.
 
 ### Harness issues found and fixed during the run
 
@@ -126,7 +127,7 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
   Correctness holds. After restoring a tree that includes `.git`, in all three repos: status is clean, fsck passes and HEAD is the original tag. That matters for agents that run the VCS themselves.
   A `.ledgerignore` (for `target/`, `node_modules/` and build outputs) is the obvious gap for real code folders.
 
-- **B2. Fine-tunes do not dedup (expected; the reference for `delta`).** Qwen2.5-0.5B-Instruct on top of the base stores 707 MB, against 712 MB for the base alone: ratio 1.41× versus 1.40×. The result is the same side by side or overwritten in place. SmolLM2-360M matches at 1.40×. Re-run `models-qwen` and `models-smollm` once `delta` lands; `TEST_PLAN.md` §4 has the pass criteria. The 147 chunks reported as reused when the fine-tune is added are the byte-identical tokenizer, vocab and merges files (doc profile, 64 KiB chunks). No tensor in the two Qwen safetensors files is byte-identical; this was checked tensor by tensor.
+- **B2. Fine-tunes do not dedup (expected; the reference for `delta`). (baseline, before delta; superseded by P1)** Qwen2.5-0.5B-Instruct on top of the base stores 707 MB, against 712 MB for the base alone: ratio 1.41× versus 1.40×. The result is the same side by side or overwritten in place. SmolLM2-360M matches at 1.40×. Re-run `models-qwen` and `models-smollm` once `delta` lands; `TEST_PLAN.md` §4 has the pass criteria. The 147 chunks reported as reused when the fine-tune is added are the byte-identical tokenizer, vocab and merges files (doc profile, 64 KiB chunks). No tensor in the two Qwen safetensors files is byte-identical; this was checked tensor by tensor.
 
 - **B3. Byte-identical files dedup perfectly.** In the SmolLM2-360M-Instruct repo, `onnx/model_uint8.onnx` and `onnx/model_quantized.onnx` are identical (365 MB). Adding the second copy costs 0 new chunks and 4 KB of disk. The whole 5.0 GB repo stores in 2.7 GB (1.84×); the ONNX fp32 export compresses well.
 
@@ -138,7 +139,10 @@ Hand-curated from the runs above; raw numbers are in `results/*.jsonl`. The test
 
 ### Pending on other work
 
-- **P1. `delta` transform.** Re-run `models-qwen`, `models-smollm` and `scale-10gb-file`, then compare with this baseline (the engine commit is in each result line).
+- **P1. DONE: delta transform re-run on real model pairs.** Re-run on the merged engine (f519a7a). Stored cost of the fine-tune on top of its base:
+  - Qwen2.5-0.5B-Instruct: **556 MB, ratio 1.78×** (was 707 MB at 1.41× without delta), i.e. 21% smaller; identical side by side or overwritten in place.
+  - SmolLM2-360M-Instruct: **403 MB, ratio 1.79×** (was 1.40×), 22% smaller.
+  Real fine-tunes change weights more than the synthetic benchmark (39% saving there). Restores through the delta chains are byte-identical (sha256 of every file), and verify runs at 312–357 MB/s through the chains.
 
-- **P2. Verified range reads (`ledger cat --offset/--length`).** The `robot-*` scenarios detect the flag and exercise it automatically: 1 MiB reads from 50 mp4s, compared with the source bytes. Until then they record a pending note.
+- **P2. DONE: verified range reads exercised on real robot video.** `ledger cat --offset/--length` on the merged engine: 50 random 1 MiB verified reads from LeRobot mp4s, compared byte for byte with the source files: aloha_static_coffee 50 MiB in 0.34 s, pusht in 0.18 s. All exact.
 
