@@ -84,6 +84,10 @@ impl Backend for LocalBackend {
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(bytes)?;
+            // Sync before the rename: otherwise a power loss can leave a
+            // truncated file under the final name, and `put` would then trust
+            // it forever because the key already exists.
+            f.sync_all()?;
         }
         fs::rename(&tmp, &path)?;
         self.unsynced.lock().unwrap().push(path);

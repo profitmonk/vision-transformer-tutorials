@@ -447,8 +447,12 @@ impl Repo {
         let t0 = Instant::now();
         let scan_start = now_ns();
         let cache = self.meta.load_scan_cache()?;
+        // If the head commit itself is unreadable (e.g. its pack was damaged),
+        // still snapshot: the folder is the best copy left, and objects lost
+        // with the pack are stored again. Only carry-forward of unreadable
+        // paths is unavailable then.
         let prev_tree = match self.head()? {
-            Some(c) => Some(self.read_commit(&c)?.tree_id()),
+            Some(c) => self.read_commit(&c).ok().map(|c| c.tree_id()),
             None => None,
         };
 
@@ -458,6 +462,7 @@ impl Repo {
         let mut links: Vec<(PathBuf, fs::Metadata)> = Vec::new();
         let mut skipped: Vec<(PathBuf, String)> = Vec::new();
         let mut ignored: Vec<PathBuf> = Vec::new();
+        let mut unstatable: Vec<(PathBuf, String)> = Vec::new();
         let mut failed_dirs: HashSet<PathBuf> = HashSet::new();
         let root = self.root.clone();
         let walker = walkdir::WalkDir::new(&root)
@@ -483,7 +488,9 @@ impl Repo {
             let md = match e.metadata() {
                 Ok(m) => m,
                 Err(err) => {
-                    skipped.push((rel, err.to_string()));
+                    // E.g. inside a directory that can be listed but not
+                    // entered: the entry exists, so it must not read as deleted.
+                    unstatable.push((rel, err.to_string()));
                     continue;
                 }
             };
@@ -546,6 +553,13 @@ impl Repo {
                 }
             }
         }
+        for (rel, mut reason) in unstatable {
+            if let Some(prev) = carry_forward(self, &rel)? {
+                reason.push_str("; previous version kept");
+                children.entry(parent_of(&rel)).or_default().push(prev);
+            }
+            skipped.push((rel, reason));
+        }
         for (rel, md) in &links {
             match fs::read_link(root.join(rel)) {
                 Ok(target) => {
@@ -596,10 +610,7 @@ impl Repo {
         let seen: HashSet<&[u8]> = files.iter().map(|(r, _)| r.as_os_str().as_bytes()).collect();
         let removed: Vec<Vec<u8>> = cache.keys().filter(|k| !seen.contains(k.as_slice())).cloned().collect();
         let parent = self.head()?;
-        let unchanged = match parent {
-            Some(p) => !opts.allow_empty && self.read_commit(&p)?.tree_id() == tree,
-            None => false,
-        };
+        let unchanged = parent.is_some() && !opts.allow_empty && prev_tree == Some(tree);
         if !opts.commit || unchanged {
             self.store.sync()?;
             self.meta.update_scan_cache(&upserts, &removed)?;

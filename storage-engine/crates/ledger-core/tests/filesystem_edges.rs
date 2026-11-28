@@ -200,7 +200,7 @@ fn file_appended_during_snapshot() {
                 writeln!(f, "line {i} {}", "x".repeat((i % 997) as usize)).unwrap();
                 i += 1;
                 // Throttled (~10 MB/s): an unthrottled writer fills the disk.
-                if i % 64 == 0 {
+                if i.is_multiple_of(64) {
                     std::thread::sleep(Duration::from_millis(3));
                 }
             }
