@@ -507,8 +507,8 @@ mod tests {
     fn peek_header_reads_pipeline_from_a_prefix() {
         let base = noise("peek", 600_000);
         let bid = ObjectId::for_chunk(&base);
-        let enc = encode_delta_chunk(&perturbed(&base), &bid, &base, &[Stage::ByteGroup(2), Stage::Zstd(3)], Some(LARGE_FRAME_SIZE))
-            .unwrap();
+        let stages = [Stage::ByteGroup(2), Stage::Zstd(3)];
+        let enc = encode_delta_chunk(&perturbed(&base), &bid, &base, &stages, Some(LARGE_FRAME_SIZE)).unwrap();
         let (raw_len, stages) = peek_header(&enc[..HEADER_PEEK_LEN]).unwrap();
         assert_eq!(raw_len, 600_000);
         assert_eq!(delta_base_of(&stages), Some(bid));

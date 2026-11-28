@@ -36,7 +36,7 @@ CBOR (RFC 8949) with these restrictions, which make encoding deterministic:
 |---|---|---|
 | 0 | version | uint (1) |
 | 1 | size | uint (total file bytes) |
-| 2 | profile | text (`"doc"` or `"large"`) |
+| 2 | profile | text (`"doc"`, `"large"` or `"tensor"`; see §3.2) |
 | 3 | chunks | array of `[hash: bytes(32), len: uint]` |
 | 4 | children | array of `[manifest_hash: bytes(32), len: uint]` |
 
@@ -92,7 +92,7 @@ Chunks **and** structured objects are stored in this frame. Structured objects u
 | 8 | 4 | `frame_size`: plaintext bytes per frame |
 | 12 | 8 | `raw_len`: total plaintext bytes |
 | 20 | 2 | `pipe_len` |
-| 22 | `pipe_len` | pipeline: CBOR array of `[name: text, param: int]` |
+| 22 | `pipe_len` | pipeline: CBOR array of `[name: text, param: int]` (`param` is bytes(32) for `"xor"`, §3.1) |
 | … | 4 | `frame_count` = ceil(`raw_len` / `frame_size`), or 0 if `raw_len` = 0 |
 | … | 12 × count | frame table: `(offset: u64, stored_len: u32)`, offsets from data start |
 | … | … | frame data |
@@ -107,10 +107,44 @@ Chunks **and** structured objects are stored in this frame. Structured objects u
 |---|---|---|
 | `"bg"` | n (1–16) | Byte grouping. The first ⌊L/n⌋·n bytes are rearranged into n planes (plane p = bytes p, p+n, p+2n, …); the remaining L mod n bytes are appended unchanged |
 | `"zstd"` | level (−7…22) | A zstd frame (RFC 8878) holding exactly the frame's bytes |
+| `"xor"` | base: **bytes(32)**, a chunk hash | Delta against a base chunk (§3.1). Byte i of the frame is XORed with byte i of the base chunk's plaintext at the same chunk offset; where the base is shorter, bytes are unchanged (XOR with 0) |
+
+The stage list is a registry: adding a stage is not a format change. Readers that don't know a stage must reject the chunk (they do: `"xor"` was added after `"bg"` and `"zstd"`, and older readers fail on it rather than misdecode).
 
 **Writer policy (not part of the format):**
-- Doc-profile chunks are a single frame. Large-profile chunks use 256 KiB frames.
-- If the pipeline would save less than 5% on the first frame, the writer stores an empty pipeline.
+- Doc-profile chunks are a single frame. Large- and tensor-profile chunks use 256 KiB frames.
+- If the pipeline would save less than 5% on the first frame, the writer stores an empty pipeline. For a delta pipeline this drops the `xor` stage too.
+
+### 3.1 Delta chunks
+
+A chunk whose pipeline starts with `["xor", base]` is a **delta chunk**; `base` is the 32-byte hash of another chunk (ID kind `c`). Example pipeline, 52 bytes of CBOR:
+
+```
+83                                         array(3)
+   82 63 786f72 5820 <32-byte base hash>   ["xor", h'…']
+   82 62 6267 02                           ["bg", 2]
+   82 64 7a737464 03                       ["zstd", 3]
+```
+
+Rules:
+
+1. `"xor"` may only be the **first** stage, and appears at most once. Readers reject it anywhere else, or with a param that is not exactly 32 bytes.
+2. **Decoding frame i** (plaintext offset `s = i · frame_size`, length `L`): undo the other stages as usual, then XOR the result with base plaintext bytes `[s, s+L)`, clipped to the base's length.
+3. The reader obtains the base's plaintext by decoding the base chunk (recursively, if it is itself a delta) and **verifies it against the base hash before using it**. The decoded delta chunk is then verified against its own ID, as for every chunk.
+4. **Chain depth** is the number of delta hops from a chunk to a chunk without `"xor"`. It is at most **4**. Writers never create a deeper chain (they store the chunk without delta instead); readers refuse to follow more than 4 hops. This bounds read amplification and rules out cycles.
+5. A delta chunk's plaintext is at least **1 MiB** (1,048,576 bytes). GC and verify rely on this: to find delta bases, they read the header of every live chunk of at least 1 MiB, whatever the profile of the manifest that references it (identical bytes in another file share the stored delta chunk). The header's first 128 bytes always contain the whole pipeline for the stages above (the longest prefix, `[xor, bg, zstd]`, is 74 bytes), so this is one small ranged read.
+6. A base is **reachable** whenever a reachable delta chunk names it. GC must never delete it.
+
+**Writer policy (not part of the format):** deltas are only written for tensor-profile files (§3.2), against the chunk at the same offset from the data origin in a *base file*: the previous version of the same path, else a tensor-profile file of the same size in the parent snapshot, else one in the current snapshot. A delta is kept only if it is at least 10% smaller than the same chunk encoded without delta.
+
+### 3.2 Tensor-profile chunking (writer policy)
+
+Manifests with profile `"tensor"` were cut into **fixed 4 MiB chunks**, not content-defined ones, so that a fine-tune's chunks line up byte for byte with its base model's. Boundaries are at `origin + k · 4 MiB` (k may be negative), clipped to `[0, size]`:
+
+- For `*.safetensors`, `origin` = 8 + the little-endian u64 in the first 8 bytes (the start of the tensor data), provided that value is at most 100,000,000, `origin ≤ size`, and byte 8 is `{`. The JSON header is then its own chunk(s), and data chunks align even if a fine-tune's header has a different length.
+- Otherwise `origin` = 0.
+
+Readers never need this rule: a manifest lists its chunks and their lengths. Only base selection uses it, to find which base chunk lines up with which chunk.
 
 ## 4. Pack files
 
@@ -177,5 +211,9 @@ Retention never rewrites commits. The oldest retained commit (the *horizon*) is 
 | Tree {hello.txt, file, 0644, 5, manifest above, mtime 1.7e18} ID | `t_xdnsjckxnka6kxz3vxkvwjwztae5s5v3tbeohmed7dj44iwmqo3q` |
 | Commit {tree above, no parents, human alice, "2026-01-01T00:00:00.000Z", "first"} ID | `k_sb27nz4njzqbuonjuxtxn7oxqqgvnvsdc5mngveo2uof75vie4ra` |
 | Frame of `b"hello"`, requested `[zstd(3)]` (dropped: too small) | `4c474332 01 00 0000 05000000 0500000000000000 0100 80 01000000 0000000000000000 05000000 68656c6c6f` |
+| Delta base: 64 bytes `(7·i) mod 256`, i = 0…63 | `c_sgdz5pu4xqnqhz6rj3vqkkwohml4mzsbmcmlkrpswbymqyslzffa` |
+| Delta target: the base with byte 10 `^= 0x01` and byte 41 `^= 0x80` | `c_o5fgiqyhjdv5iuvdrdgemeg6vwluo53azm57purvvenvhm2lg46a` |
+| ↳ stored as a delta, `[xor(base), bg(2), zstd(3)]`, one frame: header through `frame_count` | `4c474332 01 00 0000 40000000 4000000000000000 3400 83 8263786f725820 91879ebe…624bc94a 82626267 02 82647a737464 03 01000000` |
+| ↳ full frame (decoders must accept it; encoders need only match the header, since zstd output may vary by version) | `…01000000 0000000000000000 1a000000 28b52ffd20408d00…60c39ac008` |
 
 The full hex for every vector is in `tests/format_vectors.rs`.

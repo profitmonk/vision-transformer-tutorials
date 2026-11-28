@@ -175,7 +175,13 @@ impl Chunked {
 
 /// Chunk and store a file. Tensor-profile files are cut at fixed offsets
 /// from their data origin and stored as deltas against `base` where it pays.
-fn chunk_file(store: &ObjectStore, rel: &Path, mut file: fs::File, size: u64, base: Option<&DeltaBase>) -> Result<(ObjectId, Chunked)> {
+fn chunk_file(
+    store: &ObjectStore,
+    rel: &Path,
+    mut file: fs::File,
+    size: u64,
+    base: Option<&DeltaBase>,
+) -> Result<(ObjectId, Chunked)> {
     let profile = profile_for(rel, size);
     let stages = pipeline_for(rel);
     let mut out = Chunked::default();

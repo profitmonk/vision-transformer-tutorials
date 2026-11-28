@@ -183,10 +183,11 @@ Large directories (over 10k entries) split into a balanced tree keyed by name ra
 | Profile | Min | Avg | Max | Used for |
 |---|---|---|---|---|
 | `doc` | 16 KiB | 64 KiB | 256 KiB | Documents, code, config: default for the change ledger |
-| `large` | 1 MiB | 4 MiB | 16 MiB | Video, images at scale, model checkpoints, dataset shards |
+| `large` | 1 MiB | 4 MiB | 16 MiB | Video, images at scale, dataset shards |
+| `tensor` | 4 MiB | 4 MiB | 4 MiB | Model weights and raw arrays (`*.safetensors`, `*.bin`, `*.pt`, `*.pth`, `*.ckpt`, `*.gguf`, `*.npy`). **Fixed-size**, anchored at the start of the tensor data, so a fine-tune's chunks align with its base's for XOR deltas (§5.4) |
 | `whole` | — | — | — | Small files under 16 KiB are stored as a single chunk |
 
-- The profile is chosen per path with rules, e.g. `*.mp4, *.mcap, *.safetensors → large`, and recorded in the manifest so readers never need to know the rules.
+- The profile is chosen per path with rules, e.g. `*.mp4, *.mcap → large`, `*.safetensors → tensor`, and recorded in the manifest so readers never need to know the rules.
 - Changing a profile only affects new writes; old manifests stay valid.
 
 ### 5.1 Packfiles
@@ -228,6 +229,7 @@ Compression happens at four levels, in this order. Each is independent, so any c
   - The base must be in the same repository.
   - The delta chain depth is capped at 4, as in Git, to bound read latency.
   - GC treats bases as reachable whenever any delta references them.
+  - *Implemented (v0.3):* XOR only, against the chunk at the same offset of a base file chosen as the previous version of the path, else a same-size tensor file in the parent or current snapshot. Requires the fixed-size `tensor` chunking profile (§5). A delta is kept only if it saves ≥ 10%, and only for chunks ≥ 1 MiB. Byte layout and decoding rules: `specs/formats.md` §3.1.
 - `columnar` is **not** a transform here. Time-series sensor data (joint states, IMU, timestamps) compresses best with delta and dictionary encoding *per column*, which Parquet and Lance already do. Recommend storing robot logs in those formats rather than reimplementing them.
 
 **Level 3, entropy codec:** **zstd** throughout.
@@ -566,12 +568,14 @@ Measured on a 4-core Linux VM with synthetic data; details are in `README.md`.
 | zstd 19 gains 24% on logs and nothing on weights | The background recompactor should target compressible data only, chosen from the observed ratio |
 | Domain-prefixed chunk IDs would break Bao range verification | Chunk IDs are plain BLAKE3 (§3.1) |
 | Session attribution by time window also catches the user's own edits during a run | Expected (§8.1). An MCP proxy or process attribution would sharpen it |
+| XOR deltas need byte-aligned chunks, and content-defined chunking of a fine-tune cuts in different places than of its base | Tensor files use a **fixed-size `tensor` profile** (§5) aligned to the tensor data start, which survives header-length changes in safetensors |
+| A delta chunk can be shared by a manifest of any profile (identical bytes under another name) | GC finds bases by peeking at the header of **every** live chunk ≥ 1 MiB, not only tensor-profile ones; deltas are never written for smaller chunks, so document folders cost nothing extra |
 
 **Revised next steps (status):**
 1. ~~Packfiles~~: done. 100k files now use about 100 MB on disk instead of 823 MB, and the first snapshot is 2× faster.
 2. ~~Batched fsync before ref updates~~: done (`specs/formats.md` §7), plus a repository lock.
 3. ~~GC and retention~~: done. Age cutoff with a minimum to keep, protection for sessions under review, and compaction that writes before it deletes.
 4. ~~Checkpoints during sessions~~: done. Triggered by file events, with a polling fallback.
-5. The `delta` transform: **next**.
+5. ~~The `delta` transform~~: done (XOR against a base chunk, then `byte_group(2)` + zstd). A fine-tuned 256 MB bf16 checkpoint now stores 112 MB instead of 183 MB (39% smaller, 2.39× vs 1.46×). It needed a new **`tensor` chunking profile**: fixed 4 MiB chunks anchored at the start of the tensor data, because a fine-tune's content-defined cut points don't line up with its base's. Base: the previous version of the path, else a same-size tensor file. Chains are capped at 4 hops; deltas must save ≥ 10%. Snapshotting a fine-tune costs about 70% more CPU (both encodings are tried per chunk).
 6. Bao outboards.
 7. Then remote backends (M4).
