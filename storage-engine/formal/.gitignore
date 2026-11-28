@@ -1,0 +1,3 @@
+tools/
+tla/*_TTrace_*
+tla/states/

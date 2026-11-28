@@ -106,3 +106,14 @@ fn dry_run_gc_does_not_write_the_metadata() {
     assert!(repo.horizon().unwrap().is_none());
     assert_eq!(repo.log(None, usize::MAX).unwrap().len(), 3);
 }
+
+/// Runs every TLA+ model and mutation check (`formal/check.sh`). Needs Java
+/// and takes about ten minutes, so it is ignored by default:
+/// `cargo test -p ledger-core --test formal_findings -- --ignored`.
+#[test]
+#[ignore]
+fn tla_models_and_mutation_checks() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/check.sh");
+    let status = std::process::Command::new("bash").arg(script).status().expect("running formal/check.sh");
+    assert!(status.success(), "formal/check.sh reported a failure");
+}
