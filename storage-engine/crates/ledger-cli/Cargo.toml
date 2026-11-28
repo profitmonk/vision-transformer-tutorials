@@ -1,0 +1,18 @@
+[package]
+name = "ledger-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ledger"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+humantime.workspace = true
+ledger-core = { path = "../ledger-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

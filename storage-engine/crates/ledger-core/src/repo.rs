@@ -1,0 +1,587 @@
+//! Repository: snapshot a folder into the object store and read it back.
+
+use crate::chunker::{pipeline_for, profile_for};
+use crate::id::{Kind, ObjectId};
+use crate::meta::{now, Meta, ScanEntry};
+use crate::objects::{
+    Author, ChunkRef, Commit, EntryKind, Manifest, Tree, TreeEntry, MANIFEST_FANOUT,
+};
+use crate::store::ObjectStore;
+use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const LEDGER_DIR: &str = ".ledger";
+pub const MAIN_REF: &str = "main";
+
+/// Files modified this recently are not trusted to the scan cache ("racy git"
+/// problem): a write within the same timestamp tick could otherwise be missed.
+const RACY_WINDOW_NS: i64 = 2_000_000_000;
+
+pub struct Repo {
+    root: PathBuf,
+    pub store: ObjectStore,
+    pub meta: Meta,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct SnapshotStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub bytes_total: u64,
+    pub files_hashed: u64,
+    pub bytes_hashed: u64,
+    pub chunks_new: u64,
+    pub chunks_reused: u64,
+    pub stored_bytes_new: u64,
+    pub elapsed: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotOptions {
+    pub message: String,
+    pub author: Author,
+    pub session: Option<u64>,
+    /// Create a commit even if the tree is unchanged.
+    pub allow_empty: bool,
+    /// If false, only build the tree (used by `status` and safety probes).
+    pub commit: bool,
+    pub meta: Vec<(String, String)>,
+}
+
+impl SnapshotOptions {
+    pub fn new(message: impl Into<String>, author: Author) -> Self {
+        Self { message: message.into(), author, session: None, allow_empty: false, commit: true, meta: vec![] }
+    }
+
+    pub fn probe() -> Self {
+        Self { commit: false, ..Self::new("probe", Author::system()) }
+    }
+}
+
+#[derive(Debug)]
+pub struct Snapshot {
+    pub tree: ObjectId,
+    /// None if nothing changed (and allow_empty was false) or commit was false.
+    pub commit: Option<ObjectId>,
+    pub stats: SnapshotStats,
+    /// Paths that could not be read, with the reason. Their previous version
+    /// (if any) is carried forward; they are never recorded as deleted.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+}
+
+fn mtime_ns(md: &fs::Metadata) -> i64 {
+    md.mtime() * 1_000_000_000 + md.mtime_nsec()
+}
+
+fn ctime_ns(md: &fs::Metadata) -> i64 {
+    md.ctime() * 1_000_000_000 + md.ctime_nsec()
+}
+
+fn mode_bits(md: &fs::Metadata) -> u32 {
+    md.permissions().mode() & 0o7777
+}
+
+fn name_bytes(rel: &Path) -> Vec<u8> {
+    rel.file_name().map(|n| n.as_bytes().to_vec()).unwrap_or_default()
+}
+
+fn parent_of(rel: &Path) -> PathBuf {
+    rel.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+fn same_stat(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.ino() == b.ino() && a.len() == b.len() && mtime_ns(a) == mtime_ns(b) && ctime_ns(a) == ctime_ns(b)
+}
+
+struct FileDone {
+    entry: TreeEntry,
+    cache: Option<ScanEntry>,
+    hashed: bool,
+    bytes_hashed: u64,
+    chunks_new: u64,
+    chunks_reused: u64,
+    stored_new: u64,
+}
+
+/// Store a list of chunk refs as a manifest, splitting huge files into a tree (§5.3).
+pub(crate) fn write_manifest(store: &ObjectStore, size: u64, profile: &str, refs: Vec<ChunkRef>) -> Result<ObjectId> {
+    let put = |m: Manifest| store.put_object(Kind::Manifest, &m.encode());
+    if refs.len() <= MANIFEST_FANOUT {
+        return put(Manifest { size, profile: profile.into(), chunks: refs, children: vec![] });
+    }
+    let mut level: Vec<ChunkRef> = refs
+        .chunks(MANIFEST_FANOUT)
+        .map(|g| {
+            let len = g.iter().map(|r| r.len).sum();
+            let id = put(Manifest { size: len, profile: profile.into(), chunks: g.to_vec(), children: vec![] })?;
+            Ok(ChunkRef { hash: *id.hash(), len })
+        })
+        .collect::<Result<_>>()?;
+    while level.len() > MANIFEST_FANOUT {
+        level = level
+            .chunks(MANIFEST_FANOUT)
+            .map(|g| {
+                let len = g.iter().map(|r| r.len).sum();
+                let id = put(Manifest { size: len, profile: profile.into(), chunks: vec![], children: g.to_vec() })?;
+                Ok(ChunkRef { hash: *id.hash(), len })
+            })
+            .collect::<Result<_>>()?;
+    }
+    put(Manifest { size, profile: profile.into(), chunks: vec![], children: level })
+}
+
+fn chunk_file(store: &ObjectStore, rel: &Path, file: fs::File, size: u64) -> Result<(ObjectId, u64, u64, u64)> {
+    let profile = profile_for(rel, size);
+    let stages = pipeline_for(rel);
+    let (min, avg, max) = profile.sizes();
+    let reader = BufReader::with_capacity(1 << 20, file);
+    let (mut refs, mut total, mut new, mut reused, mut stored) = (Vec::new(), 0u64, 0u64, 0u64, 0u64);
+    for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
+        let c = c.map_err(|e| anyhow!("reading: {e}"))?;
+        let put = store.put_chunk(&c.data, &stages, profile.frame_size())?;
+        if put.new {
+            new += 1;
+            stored += put.stored_len;
+        } else {
+            reused += 1;
+        }
+        refs.push(ChunkRef { hash: *put.id.hash(), len: c.length as u64 });
+        total += c.length as u64;
+    }
+    let id = write_manifest(store, total, profile.name(), refs)?;
+    Ok((id, new, reused, stored))
+}
+
+fn file_entry(rel: &Path, md: &fs::Metadata, manifest: ObjectId) -> TreeEntry {
+    TreeEntry {
+        name: name_bytes(rel),
+        kind: EntryKind::File,
+        mode: mode_bits(md),
+        size: md.len(),
+        target: manifest.hash().to_vec(),
+        mtime_ns: Some(mtime_ns(md)),
+    }
+}
+
+fn scan_entry(md: &fs::Metadata, manifest: [u8; 32]) -> ScanEntry {
+    ScanEntry { ino: md.ino(), size: md.len(), mtime_ns: mtime_ns(md), ctime_ns: ctime_ns(md), mode: mode_bits(md), manifest }
+}
+
+fn process_file(
+    store: &ObjectStore,
+    root: &Path,
+    rel: &Path,
+    md: &fs::Metadata,
+    cache: &HashMap<Vec<u8>, ScanEntry>,
+    scan_start_ns: i64,
+) -> Result<FileDone> {
+    let key = rel.as_os_str().as_bytes();
+    if let Some(c) = cache.get(key) {
+        let fresh = scan_entry(md, c.manifest);
+        if *c == fresh {
+            let mid = ObjectId::new(Kind::Manifest, c.manifest);
+            if store.has(&mid)? {
+                return Ok(FileDone {
+                    entry: file_entry(rel, md, mid),
+                    cache: None,
+                    hashed: false,
+                    bytes_hashed: 0,
+                    chunks_new: 0,
+                    chunks_reused: 0,
+                    stored_new: 0,
+                });
+            }
+        }
+    }
+    let abs = root.join(rel);
+    for _attempt in 0..2 {
+        let f = fs::File::open(&abs)?;
+        let before = f.metadata()?;
+        let (mid, new, reused, stored) = chunk_file(store, rel, f, before.len())?;
+        let after = fs::symlink_metadata(&abs)?;
+        if same_stat(&before, &after) {
+            let cacheable = mtime_ns(&after) < scan_start_ns - RACY_WINDOW_NS;
+            return Ok(FileDone {
+                entry: file_entry(rel, &after, mid),
+                cache: cacheable.then(|| scan_entry(&after, *mid.hash())),
+                hashed: true,
+                bytes_hashed: after.len(),
+                chunks_new: new,
+                chunks_reused: reused,
+                stored_new: stored,
+            });
+        }
+    }
+    bail!("file kept changing while it was being read")
+}
+
+impl Repo {
+    pub fn init(root: &Path) -> Result<Repo> {
+        let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
+        let dir = root.join(LEDGER_DIR);
+        if dir.exists() {
+            bail!("{} is already a ledger repository", root.display());
+        }
+        fs::create_dir_all(dir.join("objects"))?;
+        fs::write(dir.join("FORMAT"), "1\n")?;
+        let mut repo = Self::open_at(root)?;
+        repo.meta.append_event("init", &format!("format=1 root={}", repo.root.display()))?;
+        Ok(repo)
+    }
+
+    fn open_at(root: PathBuf) -> Result<Repo> {
+        let dir = root.join(LEDGER_DIR);
+        let fmt = fs::read_to_string(dir.join("FORMAT")).unwrap_or_default();
+        if fmt.trim() != "1" {
+            bail!("unsupported repository format {:?} in {}", fmt.trim(), dir.display());
+        }
+        Ok(Repo { store: ObjectStore::local(&dir.join("objects"))?, meta: Meta::open(&dir.join("meta.db"))?, root })
+    }
+
+    /// Open the repository containing `start` (searching parent directories).
+    pub fn open(start: &Path) -> Result<Repo> {
+        let start = start.canonicalize().with_context(|| format!("{} does not exist", start.display()))?;
+        let mut cur = start.as_path();
+        loop {
+            if cur.join(LEDGER_DIR).is_dir() {
+                return Self::open_at(cur.to_path_buf());
+            }
+            cur = cur.parent().ok_or_else(|| {
+                anyhow!("not inside a ledger repository (run `ledger init` in the folder to protect)")
+            })?;
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn head(&self) -> Result<Option<ObjectId>> {
+        self.meta.get_ref(MAIN_REF)
+    }
+
+    pub fn read_commit(&self, id: &ObjectId) -> Result<Commit> {
+        if id.kind() != Kind::Commit {
+            bail!("{id} is not a commit");
+        }
+        Commit::decode(&self.store.get_object(id)?)
+    }
+
+    pub fn read_tree(&self, id: &ObjectId) -> Result<Tree> {
+        Tree::decode(&self.store.get_object(id)?)
+    }
+
+    pub fn read_manifest(&self, id: &ObjectId) -> Result<Manifest> {
+        Manifest::decode(&self.store.get_object(id)?)
+    }
+
+    /// Flatten a manifest (including child manifests) into its chunk refs.
+    pub fn manifest_chunks(&self, id: &ObjectId) -> Result<Vec<ChunkRef>> {
+        let m = self.read_manifest(id)?;
+        let mut out = m.chunks;
+        for c in m.children {
+            out.extend(self.manifest_chunks(&ObjectId::new(Kind::Manifest, c.hash))?);
+        }
+        Ok(out)
+    }
+
+    /// Stream a file's content into `w`, verifying every chunk.
+    pub fn write_file_content(&self, manifest: &ObjectId, w: &mut impl Write) -> Result<u64> {
+        let mut n = 0;
+        for c in self.manifest_chunks(manifest)? {
+            let data = self.store.get_chunk(&ObjectId::new(Kind::Chunk, c.hash))?;
+            if data.len() as u64 != c.len {
+                bail!("chunk length mismatch in {manifest}");
+            }
+            w.write_all(&data)?;
+            n += c.len;
+        }
+        Ok(n)
+    }
+
+    /// Find the tree entry at `rel` within `tree`.
+    pub fn lookup(&self, tree: &ObjectId, rel: &Path) -> Result<Option<TreeEntry>> {
+        let mut cur = *tree;
+        let comps: Vec<_> = rel.components().collect();
+        for (i, comp) in comps.iter().enumerate() {
+            let name = comp.as_os_str().as_bytes();
+            let t = self.read_tree(&cur)?;
+            let Ok(pos) = t.entries.binary_search_by(|e| e.name.as_slice().cmp(name)) else {
+                return Ok(None);
+            };
+            let e = t.entries[pos].clone();
+            if i + 1 == comps.len() {
+                return Ok(Some(e));
+            }
+            match e.object_id() {
+                Some(id) if e.kind == EntryKind::Dir => cur = id,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Commits from `from` following first parents (newest first).
+    pub fn log(&self, from: Option<ObjectId>, limit: usize) -> Result<Vec<(ObjectId, Commit)>> {
+        let mut out = Vec::new();
+        let mut cur = match from {
+            Some(c) => Some(c),
+            None => self.head()?,
+        };
+        while let Some(id) = cur {
+            if out.len() >= limit {
+                break;
+            }
+            let c = self.read_commit(&id)?;
+            cur = c.parent_ids().first().copied();
+            out.push((id, c));
+        }
+        Ok(out)
+    }
+
+    /// Resolve `HEAD`, `HEAD~N`, `main`, a full commit id, or a unique prefix.
+    pub fn resolve(&self, spec: &str) -> Result<ObjectId> {
+        let (base, back) = match spec.split_once('~') {
+            Some((b, n)) => (b, if n.is_empty() { 1 } else { n.parse::<usize>().context("bad ~N suffix")? }),
+            None => (spec, 0),
+        };
+        let mut id = match base {
+            "HEAD" | "head" | "main" | "" => self.head()?.ok_or_else(|| anyhow!("no snapshots yet"))?,
+            s => {
+                if let Ok(id) = ObjectId::parse(s) {
+                    if id.kind() == Kind::Commit && s.len() == 54 {
+                        id
+                    } else {
+                        bail!("{s} is not a commit id")
+                    }
+                } else {
+                    let needle = if s.starts_with("k_") { s.to_string() } else { format!("k_{s}") };
+                    let hits: Vec<ObjectId> = self
+                        .log(None, usize::MAX)?
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .filter(|id| id.to_string().starts_with(&needle))
+                        .collect();
+                    match hits.as_slice() {
+                        [one] => *one,
+                        [] => bail!("no commit matches {s:?}"),
+                        _ => bail!("{s:?} is ambiguous ({} commits match)", hits.len()),
+                    }
+                }
+            }
+        };
+        for _ in 0..back {
+            id = *self
+                .read_commit(&id)?
+                .parent_ids()
+                .first()
+                .ok_or_else(|| anyhow!("{spec}: history is not that long"))?;
+        }
+        Ok(id)
+    }
+
+    /// Snapshot the working folder (§8.1, §5.2).
+    pub fn snapshot(&mut self, opts: &SnapshotOptions) -> Result<Snapshot> {
+        let t0 = Instant::now();
+        let scan_start = now_ns();
+        let cache = self.meta.load_scan_cache()?;
+        let prev_tree = match self.head()? {
+            Some(c) => Some(self.read_commit(&c)?.tree_id()),
+            None => None,
+        };
+
+        // 1. Walk the folder.
+        let mut files: Vec<(PathBuf, fs::Metadata)> = Vec::new();
+        let mut dirs: Vec<(PathBuf, fs::Metadata)> = Vec::new();
+        let mut links: Vec<(PathBuf, fs::Metadata)> = Vec::new();
+        let mut skipped: Vec<(PathBuf, String)> = Vec::new();
+        let mut failed_dirs: HashSet<PathBuf> = HashSet::new();
+        let root = self.root.clone();
+        let walker = walkdir::WalkDir::new(&root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| !(e.depth() == 1 && e.file_name() == LEDGER_DIR));
+        for item in walker {
+            let e = match item {
+                Ok(e) => e,
+                Err(err) => {
+                    let p = err.path().unwrap_or(&root);
+                    let rel = p.strip_prefix(&root).unwrap_or(p).to_path_buf();
+                    // An unreadable directory: keep its previous contents, never "delete" them.
+                    if err.io_error().is_some() && p.is_dir() {
+                        failed_dirs.insert(rel.clone());
+                    }
+                    skipped.push((rel, err.to_string()));
+                    continue;
+                }
+            };
+            let rel = e.path().strip_prefix(&root)?.to_path_buf();
+            let md = match e.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    skipped.push((rel, err.to_string()));
+                    continue;
+                }
+            };
+            let ft = e.file_type();
+            if ft.is_dir() {
+                dirs.push((rel, md));
+            } else if ft.is_file() {
+                files.push((rel, md));
+            } else if ft.is_symlink() {
+                links.push((rel, md));
+            } else {
+                skipped.push((rel, "unsupported file type (socket, FIFO or device); not recorded".into()));
+            }
+        }
+        if failed_dirs.contains(Path::new("")) {
+            bail!("cannot read the repository root {}", root.display());
+        }
+
+        // 2. Hash files in parallel, reusing the scan cache.
+        let store = &self.store;
+        let results: Vec<(PathBuf, Result<FileDone>)> = files
+            .par_iter()
+            .map(|(rel, md)| (rel.clone(), process_file(store, &root, rel, md, &cache, scan_start)))
+            .collect();
+
+        // 3. Assemble trees bottom-up.
+        let mut stats = SnapshotStats::default();
+        let mut children: HashMap<PathBuf, Vec<TreeEntry>> = HashMap::new();
+        let mut upserts = Vec::new();
+        let carry_forward = |this: &Repo, rel: &Path| -> Result<Option<TreeEntry>> {
+            match prev_tree {
+                Some(t) => this.lookup(&t, rel),
+                None => Ok(None),
+            }
+        };
+        for (rel, res) in results {
+            match res {
+                Ok(done) => {
+                    stats.files += 1;
+                    stats.bytes_total += done.entry.size;
+                    if done.hashed {
+                        stats.files_hashed += 1;
+                        stats.bytes_hashed += done.bytes_hashed;
+                    }
+                    stats.chunks_new += done.chunks_new;
+                    stats.chunks_reused += done.chunks_reused;
+                    stats.stored_bytes_new += done.stored_new;
+                    if let Some(c) = done.cache {
+                        upserts.push((rel.as_os_str().as_bytes().to_vec(), c));
+                    }
+                    children.entry(parent_of(&rel)).or_default().push(done.entry);
+                }
+                Err(err) => {
+                    let mut reason = format!("{err:#}");
+                    if let Some(prev) = carry_forward(self, &rel)? {
+                        reason.push_str("; previous version kept");
+                        children.entry(parent_of(&rel)).or_default().push(prev);
+                    }
+                    skipped.push((rel, reason));
+                }
+            }
+        }
+        for (rel, md) in &links {
+            match fs::read_link(root.join(rel)) {
+                Ok(target) => {
+                    stats.symlinks += 1;
+                    children.entry(parent_of(rel)).or_default().push(TreeEntry {
+                        name: name_bytes(rel),
+                        kind: EntryKind::Symlink,
+                        mode: mode_bits(md),
+                        size: 0,
+                        target: target.as_os_str().as_bytes().to_vec(),
+                        mtime_ns: None,
+                    });
+                }
+                Err(err) => skipped.push((rel.clone(), err.to_string())),
+            }
+        }
+        dirs.sort_by_key(|(rel, _)| std::cmp::Reverse(rel.components().count()));
+        let mut root_tree = None;
+        for (rel, md) in &dirs {
+            let is_root = rel.as_os_str().is_empty();
+            if !is_root && failed_dirs.contains(rel) {
+                if let Some(prev) = carry_forward(self, rel)?.filter(|p| p.kind == EntryKind::Dir) {
+                    children.entry(parent_of(rel)).or_default().push(prev);
+                    continue;
+                }
+            }
+            let mut entries = children.remove(rel).unwrap_or_default();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let id = self.store.put_object(Kind::Tree, &Tree { entries }.encode())?;
+            stats.dirs += 1;
+            if is_root {
+                root_tree = Some(id);
+            } else {
+                children.entry(parent_of(rel)).or_default().push(TreeEntry {
+                    name: name_bytes(rel),
+                    kind: EntryKind::Dir,
+                    mode: mode_bits(md),
+                    size: 0,
+                    target: id.hash().to_vec(),
+                    mtime_ns: None,
+                });
+            }
+        }
+        let tree = root_tree.ok_or_else(|| anyhow!("repository root was not scanned"))?;
+
+        // 4. Update the scan cache.
+        let seen: HashSet<&[u8]> = files.iter().map(|(r, _)| r.as_os_str().as_bytes()).collect();
+        let removed: Vec<Vec<u8>> = cache.keys().filter(|k| !seen.contains(k.as_slice())).cloned().collect();
+        self.meta.update_scan_cache(&upserts, &removed)?;
+        stats.elapsed = t0.elapsed();
+
+        if !opts.commit {
+            return Ok(Snapshot { tree, commit: None, stats, skipped });
+        }
+
+        // 5. Commit and move the ref atomically.
+        let parent = self.head()?;
+        if let Some(p) = parent {
+            if !opts.allow_empty && self.read_commit(&p)?.tree_id() == tree {
+                return Ok(Snapshot { tree, commit: None, stats, skipped });
+            }
+        }
+        let commit = Commit {
+            tree: *tree.hash(),
+            parents: parent.iter().map(|p| *p.hash()).collect(),
+            author: opts.author.clone(),
+            session: opts.session,
+            time: now(),
+            message: opts.message.clone(),
+            meta: opts.meta.clone(),
+        };
+        let cid = self.store.put_object(Kind::Commit, &commit.encode())?;
+        if !self.meta.cas_ref(MAIN_REF, parent, cid)? {
+            bail!("another process updated the repository during this snapshot; nothing was lost, retry");
+        }
+        self.meta.append_event(
+            "commit",
+            &format!(
+                "{cid} tree={tree} parent={} author={}:{} session={} message={:?}",
+                parent.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                opts.author.kind.as_str(),
+                opts.author.name,
+                opts.session.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+                opts.message
+            ),
+        )?;
+        stats.elapsed = t0.elapsed();
+        Ok(Snapshot { tree, commit: Some(cid), stats, skipped })
+    }
+}

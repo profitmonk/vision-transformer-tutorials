@@ -1,6 +1,11 @@
 # Storage Engine — Architecture
 
-Status: **Draft v0.2** · Working name: **Ledger** (engine and first product)
+Status: **Draft v0.3** · Working name: **Ledger** (engine and first product)
+
+> **v0.3 changes:** first prototype built (see `README.md`). The byte-level contract is now `specs/formats.md`.
+> - Chunk IDs are plain BLAKE3 with no kind byte, so Bao verification works (§3.1).
+> - CBOR objects are positional arrays (§3.2).
+> - Prototype findings and reprioritization are in §19.
 
 > **v0.2 changes:** heavy-data review. Verifiable range reads with BLAKE3 tree hashing (§3.1). Chunks become sequences of independently compressed and encrypted frames (§4.1). A full compression architecture (§5.4). Location hints instead of a global location table (§5.1). The data plane never touches the metadata database (§6). Scoped dedup index (§5.5). GC at scale (§13). Integrity and provenance without a blockchain (§9.1).
 
@@ -84,14 +89,17 @@ Mutable state, kept only in the metadata store:
 
 - Algorithm: **BLAKE3-256**. It's fast, parallelizable and has a keyed mode.
 - Encoded form: `<type-prefix>_<base32-lowercase hash>`, e.g. `c_…` chunk, `m_…` manifest, `t_…` tree, `k_…` commit.
-- **Unencrypted repositories:** `id = BLAKE3(type_byte ‖ plaintext)`.
-- **Encrypted repositories:** `id = BLAKE3-keyed(repo_id_key, type_byte ‖ plaintext)`. Dedup works within a repository but IDs reveal nothing to the storage provider or to other repositories (§9).
+- **Unencrypted repositories:**
+  - **Chunks:** `id = BLAKE3(plaintext)`, with no type byte. Bao outboards verify ranges against the *standard* BLAKE3 root, so a domain prefix would break range verification. (Found while building the prototype; fixed in v0.3.)
+  - **Structured objects:** `id = BLAKE3(type_byte ‖ encoding)`.
+  - Chunks and objects can't be confused, because the type is carried in the ID prefix and storage key.
+- **Encrypted repositories:** `id = BLAKE3-keyed(repo_id_key, plaintext)`, using the same no-prefix rule for chunks. Dedup works within a repository, but IDs reveal nothing to the storage provider or to other repositories (§9). Bao's keyed mode needs to be confirmed in the `bao-tree` crate (§17).
 - The hash covers the **plaintext before compression**, so changing compression settings never changes identity. Cold data can be recompressed harder later, or a better codec adopted, without touching a single manifest.
 - **Verifiable range reads.** BLAKE3 is internally a Merkle tree over 1 KiB blocks. For large-profile chunks the engine stores a **Bao outboard** (the interior tree hashes, about 6% of chunk size at 1 KiB granularity, or about 0.4% at 16 KiB granularity) next to the chunk. A reader fetching any byte range of a 16 MiB chunk can then verify those bytes against the chunk ID **without downloading the whole chunk**. Training data loaders and lazy mounts depend on this. It is the one hashing decision that cannot be retrofitted cheaply, so it is in v1.
 
 ### 3.2 Serialization
 
-- Manifests, trees and commits use **deterministic CBOR** (RFC 8949 §4.2: canonical key order, shortest encodings). The same logical object must always produce the same bytes and hence the same ID.
+- Manifests, trees and commits use **deterministic CBOR** encoded as **positional arrays, never maps**. There is then no key-ordering rule to get wrong, the encoding is more compact, and shortest-form integers plus definite lengths make it canonical. The same logical object always produces the same bytes and hence the same ID. Exact layouts are in `specs/formats.md`.
 - Every object starts with a 1-byte **format version**. Readers reject versions they don't know rather than guessing.
 
 ---
@@ -449,14 +457,16 @@ None of this changes the formats in §3–5. It adds backends, readers and deriv
 
 ---
 
-## 14. Code layout (proposed)
+## 14. Code layout
+
+The prototype keeps store and meta as modules inside `ledger-core`. They split into their own crates when the remote backends (M4) arrive. Planned layout:
 
 ```
 storage-engine/
   crates/
-    ledger-core/      object model, IDs, CBOR, chunking, diff, restore
-    ledger-store/     Backend trait, local + OpenDAL backends, packfiles
-    ledger-meta/      MetaStore trait, SQLite impl
+    ledger-core/      object model, IDs, CBOR, chunking, diff, restore   [exists]
+    ledger-store/     Backend trait, local + OpenDAL backends, packfiles  [module today]
+    ledger-meta/      MetaStore trait, SQLite impl                        [module today]
     ledger-index/     extraction, embeddings, search (later)
     ledger-sync/      transfer protocol (later)
     ledger-cli/       `ledger` binary: init, snapshot, log, diff, restore, run
@@ -540,3 +550,28 @@ Everything else (backends, caches, codecs, dedup scope, GC strategy, index, UI) 
 - **Turso AgentFS**: copy-on-write plus an operation log for agents.
 - **Perkeep, IPFS**: content addressing.
 - **Syncthing**: block exchange and conflict handling.
+
+---
+
+## 19. Prototype findings (v0.3)
+
+Measured on a 4-core Linux VM with synthetic data; details are in `README.md`.
+
+| Finding | Consequence |
+|---|---|
+| Re-snapshotting 100k files takes 0.52 s whether nothing or 10 files changed | The scan-cache design meets the < 1 s target. Keep it |
+| 100k tiny objects take 80 MB logically but **812 MB on disk** (one filesystem block each) | **Packfiles (§5.1) move from "later" to the next milestone.** This is not just an object-store cost issue; it also affects the local disk |
+| A fine-tuned checkpoint gets **no dedup** from content-defined chunking; an XOR delta against the base compresses 2.28× vs 1.40× stored on its own | The **`delta` transform (§5.4) is worth building** before heavy-data work |
+| `byte_group(2)` improves bf16 weights (1.28× → 1.40×) and **hurts** text logs (4.32× → 3.95×) | The per-file-type pipeline policy is correct; never apply transforms globally |
+| zstd 19 gains 24% on logs and nothing on weights | The background recompactor should target compressible data only, chosen from the observed ratio |
+| Domain-prefixed chunk IDs would break Bao range verification | Chunk IDs are plain BLAKE3 (§3.1) |
+| Session attribution by time window also catches the user's own edits during a run | Expected (§8.1). An MCP proxy or process attribution would sharpen it |
+
+**Revised next steps:**
+1. Packfiles.
+2. Batched fsync before ref updates.
+3. GC and retention.
+4. Checkpoints during sessions.
+5. The `delta` transform.
+6. Bao outboards.
+7. Then remote backends (M4).

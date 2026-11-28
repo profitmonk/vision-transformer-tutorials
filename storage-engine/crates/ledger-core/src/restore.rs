@@ -1,0 +1,187 @@
+//! Restore a folder (or selected paths) to a commit (§8.4).
+//!
+//! Restore never rewrites history: it takes a checkpoint first, applies the
+//! changes with atomic renames, then records the result as a new commit, so an
+//! undo can itself be undone. The result is verified against the target tree.
+
+use crate::diff::{diff_trees, Change, ChangeKind};
+use crate::id::ObjectId;
+use crate::objects::{Author, EntryKind, TreeEntry};
+use crate::repo::{Repo, SnapshotOptions};
+use anyhow::{bail, Context, Result};
+use std::cmp::Reverse;
+use std::fs;
+use std::io::BufWriter;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct RestoreOptions {
+    pub target: ObjectId,
+    /// Restrict to these relative paths (files or folders). Empty = everything.
+    pub paths: Vec<PathBuf>,
+    pub message: Option<String>,
+    pub session: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct RestoreOutcome {
+    /// Snapshot taken just before restoring (None if nothing had changed since HEAD).
+    pub checkpoint: Option<ObjectId>,
+    /// The commit recording the restored state (None if nothing needed restoring).
+    pub commit: Option<ObjectId>,
+    pub applied: usize,
+    /// The folder now matches the target (for the selected paths).
+    pub verified: bool,
+}
+
+static TMP: AtomicU64 = AtomicU64::new(0);
+
+fn remove_any(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(md) if md.is_dir() => fs::remove_dir_all(p).with_context(|| format!("removing {}", p.display())),
+        Ok(_) => fs::remove_file(p).with_context(|| format!("removing {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn set_mtime(p: &Path, e: &TreeEntry) -> Result<()> {
+    if let Some(ns) = e.mtime_ns {
+        let ft = filetime::FileTime::from_unix_time(ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32);
+        filetime::set_file_mtime(p, ft)?;
+    }
+    Ok(())
+}
+
+fn write_file(repo: &Repo, e: &TreeEntry, dest: &Path) -> Result<()> {
+    let manifest = e.object_id().context("file entry without manifest")?;
+    let dir = dest.parent().context("destination has no parent")?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".ledger-restore-{}-{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
+    let res = (|| -> Result<()> {
+        let f = fs::File::create(&tmp)?;
+        let mut w = BufWriter::new(f);
+        repo.write_file_content(&manifest, &mut w)?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(e.mode))?;
+        if fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(dest)?;
+        }
+        fs::rename(&tmp, dest)?;
+        set_mtime(dest, e)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("restoring {}", dest.display()))
+}
+
+/// Apply diff changes (from the current tree to a target tree) to the folder.
+pub fn apply_changes(repo: &Repo, changes: &[Change]) -> Result<usize> {
+    let root = repo.root().to_path_buf();
+    let depth = |c: &&Change| c.path.components().count();
+
+    let mut removals: Vec<&Change> =
+        changes.iter().filter(|c| matches!(c.kind, ChangeKind::Deleted | ChangeKind::TypeChanged)).collect();
+    removals.sort_by_key(|c| Reverse(depth(c)));
+    for c in &removals {
+        remove_any(&root.join(&c.path))?;
+    }
+
+    let mut creations: Vec<&Change> = changes.iter().filter(|c| c.new.is_some()).collect();
+    creations.sort_by_key(depth);
+    for c in &creations {
+        let e = c.new.as_ref().unwrap();
+        let p = root.join(&c.path);
+        match e.kind {
+            EntryKind::Dir => {
+                fs::create_dir_all(&p)?;
+                fs::set_permissions(&p, fs::Permissions::from_mode(e.mode | 0o700))?;
+            }
+            EntryKind::File => match c.kind {
+                ChangeKind::ModeChanged => fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?,
+                ChangeKind::MtimeOnly => set_mtime(&p, e)?,
+                _ => write_file(repo, e, &p)?,
+            },
+            EntryKind::Symlink => {
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                remove_any(&p)?;
+                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&e.target), &p)
+                    .with_context(|| format!("creating symlink {}", p.display()))?;
+            }
+        }
+    }
+
+    // Final directory modes, deepest first, after their contents are written.
+    let mut dirs: Vec<&&Change> =
+        creations.iter().filter(|c| c.new.as_ref().is_some_and(|e| e.kind == EntryKind::Dir)).collect();
+    dirs.sort_by_key(|c| Reverse(c.path.components().count()));
+    for c in dirs {
+        let e = c.new.as_ref().unwrap();
+        fs::set_permissions(root.join(&c.path), fs::Permissions::from_mode(e.mode))?;
+    }
+    Ok(removals.len() + creations.len())
+}
+
+fn path_selected(paths: &[PathBuf], p: &Path) -> bool {
+    paths.is_empty() || paths.iter().any(|sel| p == sel || p.starts_with(sel))
+}
+
+pub fn restore(repo: &mut Repo, opts: &RestoreOptions) -> Result<RestoreOutcome> {
+    let target = repo.read_commit(&opts.target)?;
+    let target_tree = target.tree_id();
+
+    let mut pre_opts = SnapshotOptions::new("checkpoint before restore", Author::system());
+    pre_opts.session = opts.session;
+    let pre = repo.snapshot(&pre_opts)?;
+    if !pre.skipped.is_empty() {
+        bail!(
+            "cannot restore safely: {} path(s) could not be read (first: {}: {}). Fix access and retry.",
+            pre.skipped.len(),
+            pre.skipped[0].0.display(),
+            pre.skipped[0].1
+        );
+    }
+
+    let mut changes = diff_trees(repo, Some(pre.tree), Some(target_tree))?;
+    changes.retain(|c| path_selected(&opts.paths, &c.path));
+    if changes.is_empty() {
+        return Ok(RestoreOutcome { checkpoint: pre.commit, commit: None, applied: 0, verified: true });
+    }
+    let applied = apply_changes(repo, &changes)?;
+
+    let scope = if opts.paths.is_empty() {
+        "all".to_string()
+    } else {
+        opts.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(",")
+    };
+    let mut post_opts = SnapshotOptions::new(
+        opts.message.clone().unwrap_or_else(|| format!("restore to {}", opts.target.short())),
+        Author::system(),
+    );
+    post_opts.session = opts.session;
+    post_opts.meta = vec![("restore_of".into(), opts.target.to_string()), ("restore_paths".into(), scope.clone())];
+    let post = repo.snapshot(&post_opts)?;
+
+    let remaining: Vec<Change> = diff_trees(repo, Some(post.tree), Some(target_tree))?
+        .into_iter()
+        .filter(|c| path_selected(&opts.paths, &c.path))
+        .collect();
+    let verified = remaining.is_empty();
+    repo.meta.append_event(
+        "restore",
+        &format!(
+            "target={} paths={scope} checkpoint={} commit={} applied={applied} verified={verified}",
+            opts.target,
+            pre.commit.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+            post.commit.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+        ),
+    )?;
+    Ok(RestoreOutcome { checkpoint: pre.commit, commit: post.commit, applied, verified })
+}

@@ -1,0 +1,18 @@
+//! Ledger core: content-addressed snapshots, diff, restore and agent sessions.
+//!
+//! See `ARCHITECTURE.md` and `specs/formats.md` in the repository root.
+
+pub mod chunker;
+pub mod diff;
+pub mod frame;
+pub mod id;
+pub mod meta;
+pub mod objects;
+pub mod repo;
+pub mod restore;
+pub mod session;
+pub mod store;
+pub mod verify;
+
+pub use id::{Kind, ObjectId};
+pub use repo::{Repo, Snapshot, SnapshotOptions};

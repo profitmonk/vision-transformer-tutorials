@@ -1,0 +1,25 @@
+[package]
+name = "ledger-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Content-addressed snapshot, diff and restore engine"
+
+[dependencies]
+anyhow.workspace = true
+blake3 = { workspace = true, features = ["rayon"] }
+ciborium.workspace = true
+data-encoding.workspace = true
+fastcdc.workspace = true
+filetime.workspace = true
+humantime.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+walkdir.workspace = true
+blake3.workspace = true
+tempfile.workspace = true
