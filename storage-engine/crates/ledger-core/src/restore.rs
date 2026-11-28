@@ -103,7 +103,12 @@ pub fn apply_changes(repo: &Repo, changes: &[Change]) -> Result<usize> {
                 fs::set_permissions(&p, fs::Permissions::from_mode(e.mode | 0o700))?;
             }
             EntryKind::File => match c.kind {
-                ChangeKind::ModeChanged => fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?,
+                // A mode change (e.g. `chmod +x`) often comes with a new mtime; restore both,
+                // or verification sees an mtime-only difference and reports a false failure.
+                ChangeKind::ModeChanged => {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(e.mode))?;
+                    set_mtime(&p, e)?;
+                }
                 ChangeKind::MtimeOnly => set_mtime(&p, e)?,
                 _ => write_file(repo, e, &p)?,
             },

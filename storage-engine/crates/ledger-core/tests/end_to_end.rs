@@ -160,6 +160,28 @@ fn restore_is_byte_identical_and_reversible() {
 }
 
 #[test]
+fn restore_of_mode_and_mtime_change_verifies() {
+    // Found on the Linux kernel v6.11 -> v6.12 checkout (testing/RESULTS.md): a
+    // file whose mode and mtime changed but whose content did not was restored
+    // with the old mode but the new mtime, so restore reported a false
+    // "verification found differences".
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "script.sh", b"echo hi\n");
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(dir.path().join("script.sh"), old).unwrap();
+    let mut repo = Repo::init(dir.path()).unwrap();
+    let c1 = snap(&mut repo, "before").commit.unwrap();
+    fs::set_permissions(dir.path().join("script.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    filetime::set_file_mtime(dir.path().join("script.sh"), filetime::FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+    snap(&mut repo, "chmod +x");
+    let out = restore(&mut repo, &RestoreOptions { target: c1, paths: vec![], message: None, session: None }).unwrap();
+    assert!(out.verified);
+    let md = fs::metadata(dir.path().join("script.sh")).unwrap();
+    assert_eq!(md.permissions().mode() & 0o7777, 0o644);
+    assert_eq!(filetime::FileTime::from_last_modification_time(&md), old);
+}
+
+#[test]
 fn partial_restore_touches_only_selected_paths() {
     let dir = tempfile::tempdir().unwrap();
     populate(dir.path());
