@@ -164,6 +164,15 @@ What this confirms:
 - **Background recompaction at zstd 19** is worth about 24% on logs and nothing on weights, so it should run only on compressible data.
 - **The delta transform** for fine-tuned checkpoints was worth building; it is now implemented.
 
+**Encryption overhead** (release build, `bench/gen.py`, two alternating rounds each; the VM was shared and heavily loaded, load average 15–17 on 4 cores, so treat these as rough):
+
+| Dataset | Snapshot, plain → encrypted | Verify, plain → encrypted | Stored size |
+|---|---|---|---|
+| `large 384` (768 MB: video-like, logs, bf16 weights) | 8.5–9.4 s → 10.3–11.5 s (+~20%) | 1.5 s → 2.5–2.9 s | +0.02% |
+| `small 20000` (79 MB in 20k files) | 3.3–3.7 s → 3.5–3.9 s (+~5%) | 1.3–1.5 s → 1.9–2.0 s | +17% (40 bytes of nonce and tag per sealed field, two per object) |
+
+Each encrypted command also runs Argon2id once to unlock (about 0.1 s). The cost is XChaCha20-Poly1305 plus one more keyed-BLAKE3 pass per frame for the synthetic nonce.
+
 ## Known gaps (honest list)
 
 - **Not implemented yet:**
@@ -215,7 +224,7 @@ crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs TESTCOUNT tests in about TESTTIME: unit, end-to-end, delta compression, range reads, encryption, pinned format vectors, plus adversarial suites:
+Tests: `cargo test` runs 130 tests (108 before encryption) in about 3 minutes on a busy 4-core VM; the encryption suite is the slowest, since it re-reads objects after every tampered byte: unit, end-to-end, delta compression, range reads, encryption, pinned format vectors, plus adversarial suites:
 
 - `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
 - `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;
