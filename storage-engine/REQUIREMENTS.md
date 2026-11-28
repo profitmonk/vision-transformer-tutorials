@@ -67,13 +67,13 @@ It does **not** cover a malicious user with write access to `meta.db` (§15, L-4
 
 | ID | Requirement | Verify | Status |
 |---|---|---|---|
-| DUR-1 | At every instant, including after any crash, every ref MUST point to a commit whose closure is durable. | F (planned: snapshot/sync/CAS model); T `sigkill_during_snapshot_leaves_repository_consistent`; R `failure-sigkill` | 🟡 |
-| DUR-2 | A scan-cache entry MUST reference only manifests whose closure is durable. | F (planned); A (`repo.rs` step 4 ordering) | 🟡 |
-| DUR-3 | After a crash during a snapshot, the previous HEAD MUST be restorable and `verify` MUST pass. Objects written before the crash MAY remain as unreachable garbage. | T `sigkill_during_snapshot_leaves_repository_consistent`; R `failure-sigkill` | ✅ |
-| DUR-4 | Before a restore modifies any managed path, the folder's current state MUST be committed (the pre-restore checkpoint). A crash mid-restore MUST therefore be recoverable to either the pre-restore or the target state. | T `restore_is_byte_identical_and_reversible`; R `failure-sigkill` (kill-restore) | ✅ |
-| DUR-5 | GC MUST make compacted copies durable before deleting any pack that held live objects. A crash at any point in GC MUST NOT lose a live object. | F (planned: GC compaction model); T `repack_then_delete_keeps_objects` | 🟡 |
-| DUR-6 | If any store write fails (ENOSPC, EIO, permission), the snapshot MUST fail with a non-zero exit and MUST NOT move any ref or update the scan cache. | T `store_write_failure_aborts_snapshot_instead_of_skipping`; R `failure-enospc` | ✅ |
-| DUR-7 | Restored files MUST be fully written and fsynced under a temporary name before being renamed into place. A crash MUST NOT leave a truncated file under its final name. | A (`restore.rs::write_file`); power loss can't be tested here (L-6) | 🟡 |
+| DUR-1 | At every instant, including after any crash, every ref MUST point to a commit whose closure is durable. | F `formal/tla/Snapshot.tla` (Dur1), `Gc.tla` (Gc1); T `sigkill_during_snapshot_leaves_repository_consistent`, `sync_covers_reused_objects_and_new_directories`; R `failure-sigkill` | ✅ |
+| DUR-2 | A scan-cache entry MUST reference only manifests whose closure is durable. | F `formal/tla/Snapshot.tla` (Dur2), `Gc.tla` (Dur2); T `gc_never_leaves_the_scan_cache_pointing_at_deleted_chunks` | ✅ |
+| DUR-3 | After a crash during a snapshot, the previous HEAD MUST be restorable and `verify` MUST pass. Objects written before the crash MAY remain as unreachable garbage. | F `formal/tla/Snapshot.tla` (Dur3, Dur1); T `sigkill_during_snapshot_leaves_repository_consistent`; R `failure-sigkill` | ✅ |
+| DUR-4 | Before a restore modifies any managed path, the folder's current state MUST be committed (the pre-restore checkpoint). A crash mid-restore MUST therefore be recoverable to either the pre-restore or the target state. | F `formal/tla/Restore.tla` (Dur4); T `restore_is_byte_identical_and_reversible`; R `failure-sigkill` (kill-restore) | ✅ (concurrent writer: L-14) |
+| DUR-5 | GC MUST make compacted copies durable before deleting any pack that held live objects. A crash at any point in GC MUST NOT lose a live object. | F `formal/tla/Gc.tla` (Gc1, crashes at every step); T `repack_then_delete_keeps_objects`, `recompacting_a_compacted_pack_keeps_its_objects` | ✅ |
+| DUR-6 | If any store write fails (ENOSPC, EIO, permission), the snapshot MUST fail with a non-zero exit and MUST NOT move any ref or update the scan cache. | F `formal/tla/Snapshot.tla` (Dur6); T `store_write_failure_aborts_snapshot_instead_of_skipping`; R `failure-enospc` | ✅ |
+| DUR-7 | Restored files MUST be fully written and fsynced under a temporary name before being renamed into place. A crash MUST NOT leave a truncated file under its final name. | F `formal/tla/Restore.tla` (Dur7: the protocol); A (`restore.rs::write_file` follows it); real power loss untested (L-6) | ✅ |
 
 ## 4. Snapshot correctness (SNAP)
 
@@ -92,10 +92,10 @@ It does **not** cover a malicious user with write access to `meta.db` (§15, L-4
 
 | ID | Requirement | Verify | Status |
 |---|---|---|---|
-| RES-1 | After a successful full restore to commit C that reports *Verified*, the managed paths MUST equal C's tree exactly: content, modes, symlink targets, file mtimes. | T `restore_is_byte_identical_and_reversible`, model tests; R `code-*`, `models-*`, `scale-*` (sha256 of every file) | ✅ |
+| RES-1 | After a successful full restore to commit C that reports *Verified*, the managed paths MUST equal C's tree exactly: content, modes, symlink targets, file mtimes. | T `restore_is_byte_identical_and_reversible`, model tests; R `code-*`, `models-*`, `scale-*` (sha256 of every file); F `formal/tla/Restore.tla` (Res1) | ✅ |
 | RES-2 | A partial restore of paths P MUST change only paths under P, plus ancestors of P that must become directories again. | T `partial_restore_touches_only_selected_paths`, `partial_restore_recreates_parent_with_its_mode`, model test | ✅ |
 | RES-3 | Restore and undo MUST NOT create, modify or delete anything outside the folder, including through symlinks the folder contains. | T `partial_restore_does_not_write_through_symlinked_parent`, model test (outside-folder check); F/K (planned) | 🟡 |
-| RES-4 | Restore MUST be reversible: the pre-restore checkpoint (DUR-4) restores the state before the restore. | T `restore_is_byte_identical_and_reversible` | ✅ |
+| RES-4 | Restore MUST be reversible: the pre-restore checkpoint (DUR-4) restores the state before the restore. | F `formal/tla/Restore.tla` (Res4); T `restore_is_byte_identical_and_reversible` | ✅ (concurrent writer: L-14) |
 | RES-5 | Restore MUST refuse to run if any managed path is unreadable, since carrying it forward could overwrite unseen data. | T (planned: explicit test); A (`restore.rs`) | 🟡 |
 | RES-6 | Restore and undo MUST NOT create, modify or delete paths excluded by the current `.ledgerignore`. | T `ledgerignore_excludes_paths_and_restore_never_touches_them` | ✅ |
 | RES-7 | Undo of session S MUST refuse, unless forced, if any selected path changed after S ended. | T `session_undo_after_rm_rf`; R `agent-session-kubernetes` | ✅ |
@@ -117,10 +117,10 @@ It does **not** cover a malicious user with write access to `meta.db` (§15, L-4
 
 | ID | Requirement | Verify | Status |
 |---|---|---|---|
-| GC-1 | GC MUST NOT delete any live object, delta base of a live chunk, or outboard of a live chunk. | F (planned); T `gc_removes_garbage_and_keeps_everything_reachable`, `finetune_of_same_path_is_stored_as_delta_and_survives_gc`, `delta_chunk_shared_by_a_non_tensor_file_keeps_its_base`, `gc_keeps_live_outboards_and_removes_dead_ones` | 🟡 |
-| GC-2 | Retention MUST keep:<br>• every commit newer than `keep_days`;<br>• the newest `keep_min` commits;<br>• the start commit of every session in *running* or *review*. | T `retention_prunes_old_history_but_head_restores`, `retention_never_prunes_an_open_session` | ✅ |
-| GC-3 | `gc --dry-run` MUST NOT modify the store or the metadata, apart from transiently. | T `gc_removes_garbage_and_keeps_everything_reachable` | ✅ |
-| GC-4 | GC MUST NOT delete objects, packs or outboards modified within the grace period. | A; T (planned) | 🟡 |
+| GC-1 | GC MUST NOT delete any live object, delta base of a live chunk, or outboard of a live chunk. | F `formal/tla/Gc.tla` (Gc1); T `gc_removes_garbage_and_keeps_everything_reachable`, `finetune_of_same_path_is_stored_as_delta_and_survives_gc`, `delta_chunk_shared_by_a_non_tensor_file_keeps_its_base`, `gc_keeps_live_outboards_and_removes_dead_ones`, `recompacting_a_compacted_pack_keeps_its_objects` | ✅ |
+| GC-2 | Retention MUST keep:<br>• every commit newer than `keep_days`;<br>• the newest `keep_min` commits;<br>• the start commit of every session in *running* or *review*. | F `formal/tla/Gc.tla` (Gc2); T `retention_prunes_old_history_but_head_restores`, `retention_never_prunes_an_open_session` | ✅ |
+| GC-3 | `gc --dry-run` MUST NOT modify the store or the metadata, apart from transiently. | F `formal/tla/Gc.tla` (Gc3, including crashes); T `gc_removes_garbage_and_keeps_everything_reachable`, `dry_run_gc_does_not_write_the_metadata` | ✅ |
+| GC-4 | GC MUST NOT delete objects, packs or outboards modified within the grace period. | F `formal/tla/Gc.tla` (Gc4); T (planned) | ✅ |
 | GC-5 | A session whose start commit was pruned MUST be marked *expired*, and undo MUST refuse it. | T `retention_never_prunes_an_open_session` | ✅ |
 
 ## 8. Concurrency (CON)
@@ -128,14 +128,14 @@ It does **not** cover a malicious user with write access to `meta.db` (§15, L-4
 | ID | Requirement | Verify | Status |
 |---|---|---|---|
 | CON-1 | At most one ledger process MUST mutate a repository at a time. Others wait. | T `second_process_waits_for_the_lock` | ✅ |
-| CON-2 | Ref updates MUST be compare-and-swap. A lost update MUST NOT be possible. | T `cas_semantics`; F (planned) | 🟡 |
+| CON-2 | Ref updates MUST be compare-and-swap. A lost update MUST NOT be possible. | T `cas_semantics`; F `formal/tla/Snapshot.tla` with `SnapshotCon.cfg` (Con2: two processes, lock removed) | ✅ |
 
 ## 9. Robustness against corrupt or hostile storage (ROB)
 
 | ID | Requirement | Verify | Status |
 |---|---|---|---|
-| ROB-1 | No decoder of stored bytes (frames, delta frames, objects, pack indexes, outboards) may panic on any input. | T `*_survive_random_and_mutated_input`, `outboard_parsing_and_verification_never_panic`; K (planned) | 🟡 |
-| ROB-2 | Decoders MUST NOT allocate memory based only on length claims in the input. Objects claiming more than 2³² bytes MUST be rejected. | T `frame_header_length_claims_are_checked` (allocation-guarded); K (planned) | 🟡 |
+| ROB-1 | No decoder of stored bytes (frames, delta frames, objects, pack indexes, outboards) may panic on any input. | T `*_survive_random_and_mutated_input`, `outboard_parsing_and_verification_never_panic`; K `kani_proofs.rs` (bounded; zstd excluded), Miri | 🟡 (K proves the outboard arithmetic for all inputs; byte-level parser harnesses not yet finishing) |
+| ROB-2 | Decoders MUST NOT allocate memory based only on length claims in the input. Objects claiming more than 2³² bytes MUST be rejected. | T `frame_header_length_claims_are_checked` (allocation-guarded); K `kani_proofs.rs` (frame table and pack index allocation bounded by input; length caps) | 🟡 |
 | ROB-3 | A damaged pack MUST be reported and skipped, never fatal. Snapshots not depending on it MUST remain restorable. | T `hostile_pack_files_are_reported_not_fatal`, `damaged_pack_index_is_reported_not_fatal`, `truncated_newest_pack_degrades_gracefully` | ✅ |
 | ROB-4 | Delta chains MUST NOT exceed 4 hops, on write or on read. | T `delta_chains_are_capped`, `readers_refuse_chains_deeper_than_the_cap` | ✅ |
 
@@ -232,36 +232,50 @@ Implemented in `crates/ledger-index` (`ledger index`, `ledger search`); the desi
 | L-12 | An externally stored folder that moves to another volume (or is copied) is not found automatically: `ledger attach --store <dir>` rebinds it. Detection of moves uses `st_dev`/`st_ino`, which a reboot can change for some volumes. |
 | L-13 | Encrypted repositories protect the *store* only. `meta.db` (scan cache with file names, refs, events) stays plaintext on the device (ENC-7). The passphrase is read from `LEDGER_PASSPHRASE` or a prompt and kept in process memory while ledger runs; `ledger run` removes it from the command's environment, but a process of the same user could still read ledger's memory. Sizes and access patterns leak (`specs/formats.md` §11.8). |
 
+| L-14 | A write to a path made after the pre-restore checkpoint has read it, and before the restore replaces or removes that path, is lost (found by `formal/tla/Restore.tla`, `Restore_ConcurrentEdits`). No ordering of the current steps closes this window: there is no atomic view of the folder (cf. L-1). Mitigation (planned): re-check each path's stat against the checkpoint entry immediately before replacing it, and abort on a mismatch, which shrinks the window to the check-to-rename gap. |
+
 ## 16. Formal verification plan
 
-| Model / proof | Requirements | Tool |
-|---|---|---|
-| **Snapshot commit protocol**: object writes, fsync, scan-cache update and ref CAS, with crashes at every step and lost unsynced writes on power loss | DUR-1, DUR-2, DUR-3, DUR-6, CON-2 | TLA+/TLC (or Stateright) |
-| **GC and compaction** interleaved with crashes; the retention horizon | DUR-5, GC-1, GC-2, GC-4 | TLA+/TLC (or Stateright) |
-| **Restore protocol**: checkpoint, apply, post-snapshot, verify, with crashes | DUR-4, RES-4, RES-7 | TLA+/TLC (or Stateright) |
-| **Sync protocol**: two replicas, concurrent pushes, interrupted transfers | SYNC-1, SYNC-2, SYNC-4 | TLA+/TLC (or Stateright); the protocol to model is `specs/formats.md` §12 |
-| **Decoders**: frame header, pipeline, pack index, outboard node arithmetic | ROB-1, ROB-2, INT-1 (bounded) | Kani; Miri for UB |
-| **Path confinement**: restore's path handling never leaves the root | RES-3 | Kani over the path-joining helpers, plus property tests |
+| Model / proof | Requirements | Tool | Status |
+|---|---|---|---|
+| **Snapshot commit protocol**: object writes, fsync, scan-cache update and ref CAS, with crashes at every step and lost unsynced writes on power loss | DUR-1, DUR-2, DUR-3, DUR-6, CON-2 | TLA+/TLC: `formal/tla/Snapshot.tla` | ✅ done (4.0M states) |
+| **GC and compaction** interleaved with snapshots, probes, sessions, time and crashes; the retention horizon | DUR-5, GC-1, GC-2, GC-3, GC-4, DUR-2 | TLA+/TLC: `formal/tla/Gc.tla` | ✅ done (12.9M states) |
+| **Restore protocol**: checkpoint, apply, post-snapshot, verify, with crashes | DUR-4, RES-4, DUR-7, RES-1 | TLA+/TLC: `formal/tla/Restore.tla` | ✅ done (RES-7 not modelled) |
+| **Sync protocol**: two replicas, concurrent pushes, interrupted transfers | SYNC-1, SYNC-2, SYNC-4 | TLA+/TLC; the protocol to model is `specs/formats.md` §12 | ⏳ next |
+| **Decoders**: frame header, pipeline, pack index, outboard node arithmetic | ROB-1, ROB-2 (bounded) | Kani: `crates/ledger-core/src/kani_proofs.rs`; Miri for UB | 🟡 partial: arithmetic proved, parser harnesses pending |
+| **Path confinement**: restore's path handling never leaves the root | RES-3 | Kani over the path-joining helpers, plus property tests | ⏳ |
 
-Every model states the requirement IDs it checks. A model counterexample is a bug: it gets a test reproducing it, then a fix.
+Every model states the requirement IDs it checks, its abstraction and its bounds; `formal/README.md` gives the results. A model counterexample is a bug: it gets a test reproducing it, then a fix.
+
+**What was done** (details, bounds and traces in `formal/README.md`):
+
+- Three TLA+ models, checked exhaustively by TLC at the stated bounds, with SIGKILL and power loss (loss of any write not yet fsynced, with the OS free to persist pending writes in any order) at every step. `formal/check.sh` runs them.
+- **Mutation checks**: for every property, a deliberate protocol mutation (CAS before fsync, cache before fsync, delete before fsync, skipped write error, plain ref write, no checkpoint, no grace period, …) must yield a counterexample; all 18 such checks do (6 of them reproduce the pre-fix code).
+- **Five findings**, four of them real bugs, each reproduced by a failing test and fixed (`tests/formal_findings.rs`, `store.rs` test `sync_covers_reused_objects_and_new_directories`):
+  1. GC deleted live objects when re-compacting an already-compacted pack: same bytes, same content-addressed key, then "old" pack deleted (data loss, no crash needed).
+  2. GC could delete chunks that a scan-cache entry still relied on (after `ledger status` or a crashed snapshot), so the next snapshot committed missing content.
+  3. A crash during `gc --dry-run` left the proposed horizon in place, making the dry run's pruning permanent.
+  4. Objects deduplicated against an unsynced write of a killed process, and newly created loose directories, were never fsynced, so a power loss after the ref moved could lose them.
+  5. A write made during a restore, between the checkpoint and the replacement of that path, is lost: not fixable by reordering; recorded as L-14.
+- Kani: the outboard tree and range arithmetic is proved free of overflow for every input (3 harnesses, all u64). The byte-level parser harnesses (frame header, pipeline, pack index, outboard header) are written but did not finish within 10 min each; ROB-1/ROB-2 for those rest on `tests/decoder_enumeration.rs` (structured exhaustive enumeration, not a proof) and the fuzz-style tests. Miri runs the decoder unit tests that do not reach zstd (C), with no UB found.
 
 ## 17. Traceability summary
 
 | Area | Requirements | ✅ | 🟡 | ⏳ |
 |---|---|---|---|---|
 | INT | 5 | 4 | 1 | 0 |
-| DUR | 7 | 3 | 4 | 0 |
+| DUR | 7 | 7 | 0 | 0 |
 | SNAP | 8 | 8 | 0 | 0 |
 | RES | 10 | 7 | 3 | 0 |
 | SES | 5 | 4 | 1 | 0 |
-| GC | 5 | 3 | 2 | 0 |
-| CON | 2 | 1 | 1 | 0 |
+| GC | 5 | 5 | 0 | 0 |
+| CON | 2 | 2 | 0 | 0 |
 | ROB | 4 | 2 | 2 | 0 |
 | EFF | 3 | 3 | 0 | 0 |
 | PLAT | 11 | 5 | 4 | 2 |
 | ENC | 7 | 6 | 1 | 0 |
 | SYNC | 9 | 7 | 2 | 0 |
 | SRCH | 6 | 5 | 1 | 0 |
-| **Total** | **82** | **58** | **22** | **2** |
+| **Total** | **82** | **65** | **15** | **2** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.

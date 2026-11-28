@@ -25,5 +25,8 @@ pub mod sync;
 pub mod transfer;
 pub mod verify;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 pub use id::{Kind, ObjectId};
 pub use repo::{Repo, Snapshot, SnapshotOptions};

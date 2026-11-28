@@ -39,3 +39,6 @@ s3 = ["dep:opendal", "dep:tokio"]
 walkdir.workspace = true
 blake3.workspace = true
 tempfile.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

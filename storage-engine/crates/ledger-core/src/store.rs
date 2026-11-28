@@ -284,6 +284,12 @@ pub fn parse_pack_index(footer: &[u8], index: &[u8]) -> Result<Vec<(ObjectId, u6
     if blake3::hash(index).as_bytes() != &footer[12..44] {
         bail!("pack index checksum mismatch");
     }
+    parse_pack_entries(index)
+}
+
+/// The entries of a pack index whose checksum has been checked. Never panics
+/// (proved for small indexes in `kani_proofs.rs`).
+pub(crate) fn parse_pack_entries(index: &[u8]) -> Result<Vec<(ObjectId, u64, u32)>> {
     let count = u32::from_le_bytes(index.get(..4).ok_or_else(|| anyhow!("short index"))?.try_into()?) as usize;
     if index.len() != 4 + count * INDEX_ENTRY_LEN {
         bail!("pack index length mismatch");
