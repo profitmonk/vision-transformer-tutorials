@@ -18,7 +18,7 @@
 //! manifests and chunks carry no such promise (an interrupted transfer
 //! leaves some), so their presence only skips the transfer, never the walk.
 
-use crate::cloudsync::cloud_sync_location;
+use crate::platform::sync_engine_for;
 use crate::diff::diff_trees;
 use crate::frame::LARGE_FRAME_SIZE;
 use crate::id::{Kind, ObjectId};
@@ -121,11 +121,13 @@ pub fn guard_cloud_folder(repo: &Repo, url: Option<&RemoteUrl>, allow: bool) -> 
         places.push(p.clone());
     }
     for p in places {
-        if let Some(why) = cloud_sync_location(&p) {
+        if let Some(info) = sync_engine_for(&p) {
             bail!(
-                "refusing to sync: {why}. Two sync engines on one folder fight each other (restores get \
+                "refusing to sync {}: {}. Two sync engines on one folder fight each other (restores get \
                  re-uploaded, conflict copies multiply) and file:// ref locking does not work across a \
-                 replicated folder. Move the folder or remote elsewhere, or pass --allow-cloud-folder to override."
+                 replicated folder. Move the folder or remote elsewhere, or pass --allow-cloud-folder to override.",
+                p.display(),
+                info.describe()
             );
         }
     }
@@ -199,12 +201,19 @@ fn status_path(repo: &Repo) -> PathBuf {
 }
 
 /// The status file of the running or last transfer, without taking the
-/// repository lock (a push holds it). For `ledger sync status`.
+/// repository lock (a push holds it). For `ledger sync status`. Finds the
+/// store in the folder or, for an external store (PLAT-1), via the registry.
 pub fn read_status(start: &Path) -> Result<String> {
     let start = start.canonicalize()?;
+    let bindings = crate::platform::data_dir().map(|d| crate::location::Registry::new(d).entries()).unwrap_or_default();
     for dir in start.ancestors() {
-        let d = dir.join(LEDGER_DIR);
-        if d.is_dir() {
+        let inside = dir.join(LEDGER_DIR);
+        let d = if inside.is_dir() {
+            Some(inside)
+        } else {
+            bindings.iter().find(|b| b.folder == dir).map(|b| b.store.clone())
+        };
+        if let Some(d) = d {
             return match std::fs::read_to_string(d.join(STATUS_FILE)) {
                 Ok(s) => Ok(s),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("no transfer has run yet\n".into()),

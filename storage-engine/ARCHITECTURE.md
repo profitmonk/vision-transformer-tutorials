@@ -280,6 +280,22 @@ trait Backend {
 - **Key layout spreads load.** Keys begin with hash characters, so writes and reads spread evenly across object-store partitions. S3 and others scale request rates per key prefix.
 - **Durability is delegated** to the backend (S3-class stores replicate and erasure-code internally). Caches hold no unique data. **Placement policies** can mirror a repository to a second backend or region for disaster recovery.
 
+### 6.1 Where the store lives: folders other sync engines manage
+
+Ledger's first users keep their work in iCloud Drive, Dropbox, OneDrive or Google Drive. A store inside such a folder would be uploaded (gigabytes of packs), its SQLite database could be corrupted by sync, and provider conflict copies (`meta 2.db`) would break it. So (REQUIREMENTS §11, `src/platform.rs`, `src/location.rs`):
+
+- **Detection** (`platform::sync_engine_for`, the one predicate shared with sync and search): `~/Library/Mobile Documents/` (iCloud Drive), `~/Library/CloudStorage/*` (File Provider: Dropbox, OneDrive, Google Drive, Box, others), legacy `~/Dropbox*`, `~/OneDrive*`, `~/Google Drive`, Dropbox folders listed in `~/.dropbox/info.json`, and `~/Desktop`/`~/Documents` when iCloud "Desktop & Documents" is on. That setting can't be read reliably, so unless iCloud Drive shows Desktop/Documents entries they count as *possibly* synced, which is treated as synced.
+- **External store.** `ledger init` in a synced folder puts the store in the per-machine data directory (`~/Library/Application Support/Ledger/stores/<repo-id>` on macOS), never inside a synced location. `--store <dir>` chooses the place; `--store-inside` keeps `.ledger/` in the folder, with a warning.
+- **A registry, not a pointer file.** Each machine keeps `repos/<repo-id>.binding` (folder path, folder `dev:ino`, store path) in its data directory. Nothing is written into the folder. The alternative, a `.ledger` pointer file in the folder, fails the case that matters most: **two Macs protecting the same iCloud folder**. The pointer would sync to the other Mac, where it names a store that doesn't exist (or, with the same user name, a path that holds a different repository); the second Mac's `init` would overwrite it and sync back, or iCloud would make `.ledger 2`. With a per-machine registry, each Mac has its own repository id, store and history, and the shared folder carries no Ledger state at all. Each Mac sees the other's edits as ordinary changes arriving in the folder (L-2), and a restore on one Mac reaches the other only as ordinary file changes through iCloud.
+- **Moves.** A folder renamed or moved on the same volume keeps its `dev:ino`, so `open` finds it and updates the registry. A copy to another volume needs `ledger attach --store <dir>`.
+- **Machine binding.** A store that must not travel carries `MACHINE` (this machine's random id from the data directory). External stores and in-folder stores created in synced folders get one; opening it on another machine is refused, because a store reached through sync is never safe to write from two machines. Ordinary in-folder stores stay portable.
+
+**Placeholders (PLAT-2).** Providers evict content and leave *dataless* files (`SF_DATALESS` in `st_flags`; pre-Sonoma iCloud left `.name.icloud` stubs). The snapshot walk checks the flag on the lstat it already has and never opens such a file: it uses the scan cache if the stat still matches, else the previous snapshot's entry, else leaves it out of this snapshot. It is never recorded as deleted. Dataless directories are not entered. Restore refuses, before writing anything, to replace, delete or write inside a placeholder unless the user passes `--overwrite-cloud-placeholders`.
+
+**Filename collisions (RES-10).** APFS and HFS+ are case-insensitive and Unicode-normalisation-insensitive by default; a snapshot taken on Linux can hold `README` and `readme`, or NFC and NFD spellings of `Café`. Before writing, restore probes the destination filesystem (a temp file with an NFC `é`, looked up case-flipped and as NFD) and checks, for every directory it creates names in, that the resulting names don't collide under those rules. It also asks the filesystem directly whether a created name already resolves to a different entry. Any collision fails the restore with the paths listed.
+
+**Extended attributes (PLAT-9).** v1 records none. Restore changes modes and mtimes in place, so untouched files keep Finder tags and quarantine flags; a file whose content is rewritten is a new file without them.
+
 ---
 
 ## 7. Metadata store
@@ -409,7 +425,20 @@ new manifest → index_job(content_hash, mime)
 
 ---
 
-## 11. Transfer and sync protocol (post-MVP)
+## 11. Transfer and sync protocol
+
+**Implemented (v1 sync):** `ledger push` / `fetch` / `pull` / `fast-forward` against `file://` directories and `s3://` buckets. The byte-level protocol, ref CAS and consistency assumptions are in `specs/formats.md` §11; this section keeps the design sketch. Decisions:
+
+- **No server.** A remote is plain object storage holding the local store's own keys (packs, loose objects, outboards) plus small ref objects. Clients do the walking; the "server" steps below are GET/HEAD/ranged GET.
+- **Ref CAS on object storage:** S3 conditional writes (`If-None-Match: *` to create, `If-Match: <etag>` to replace; probed once per remote, refused if the server ignores them); `file://` uses `flock` + atomic rename. No lock service, no DynamoDB table.
+- **Closure invariant:** commits are written last, so "remote has commit" means "remote has its closure". Push and fetch stop walking history there, and diff each new tree against its parent's tree, so incremental transfers cost what changed.
+- **S3 client: Apache OpenDAL** (as planned in §6), behind the sync `Backend` trait: each call blocks on a shared tokio runtime, and a thread pool (`transfer.rs`) keeps many requests in flight. The local path is untouched (no async, no new locks). OpenDAL over the AWS SDK: smaller, one API for S3/R2/GCS/Azure later, and first-class conditional writes; over a hand-written signer: SigV4, retries of streaming bodies, and virtual-host/path-style quirks are not worth owning.
+- **Packs on push:** small objects are re-packed into new ~32 MiB packs (one PUT each) rather than copying local packs, which hold objects the remote may already have (or garbage). Fetch reads remote pack indexes and coalesces ranged GETs.
+- **Never touches the folder:** fetch moves only `remotes/<name>/main`. Applying is `ledger restore remotes/<name>/main` (a new local commit, all RES guarantees) or `ledger fast-forward` when `main` is an ancestor and the folder is clean. Merge is out of scope.
+- **GC:** remote-tracking refs are GC roots locally. There is no remote GC yet (constraints in `specs/formats.md` §11.8).
+
+The original sketch:
+
 
 ```
 client → server:  WANT ref "workspaces/docs/main"

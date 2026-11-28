@@ -171,10 +171,14 @@ Stored frames under **1 MiB** are packed. Larger frames are stored loose (§5). 
 ## 5. Repository layout (local backend)
 
 ```
-<folder>/.ledger/
+<folder>/.ledger/     (or an external store directory, §10)
   FORMAT              "1\n"
   lock                exclusive advisory lock held by any process using the repository
   meta.db             SQLite: refs, events, scan_cache, sessions, settings (e.g. horizon)
+  .metadata_never_index   empty; tells Spotlight not to index the store (PLAT-7)
+  MACHINE             optional: id of the only machine allowed to open this store (§10)
+  BINDING             external stores only: copy of the registry entry (§10)
+  tmp/                restore staging and the filename-rules probe; emptied by restore
   objects/packs/<64 hex chars>.pack            packed small objects (§4)
   objects/<hh>/<62 hex chars>.<prefix>         loose large objects
   objects/<hh>/<62 hex chars>.c.obao           Bao outboard of a multi-frame chunk (§9)
@@ -253,3 +257,133 @@ A wrong `raw_len` only changes the assumed tree shape. It cannot make forged byt
 **Verification by `verify`:** rebuild the outboard from the chunk's plaintext and compare it byte for byte (this also checks that its root is the chunk ID).
 
 **GC:** an outboard is live exactly when its chunk is live. GC deletes the outboards of unmarked chunks, subject to the same grace period as objects.
+
+## 10. Store location: in-folder or external (PLAT-1)
+
+Added in v1 without a version bump: the store's *contents* (§5) are unchanged; only where it lives and how it is found are new. Repositories made before this have an in-folder store and no `MACHINE` file, and open as before. Rationale: `ARCHITECTURE.md` §6.1.
+
+**Per-machine data directory** (`D`), never inside a synced folder:
+
+| Platform | `D` |
+|---|---|
+| any | `$LEDGER_DATA_DIR` if set and non-empty |
+| macOS | `$HOME/Library/Application Support/Ledger` |
+| other | `$XDG_DATA_HOME/ledger`, else `$HOME/.local/share/ledger` |
+
+```
+D/
+  machine-id              32 lowercase hex chars + "\n": random, created once
+  registry.lock           advisory lock serialising registry writes
+  repos/<repo-id>.binding one registry entry per external store
+  stores/<repo-id>/       default location of an external store (layout §5)
+```
+
+**Binding file** (registry entry, and the store's `BINDING` copy). UTF-8 text, `\n`-terminated lines, `key SP value`; the value runs to the end of the line. Paths are absolute and must be valid UTF-8 without line breaks (writers refuse others).
+
+```
+ledger-binding 1
+repo-id <32 hex>                  random at init; names the store
+folder <absolute canonical path>  the protected folder on this machine
+folder-id <st_dev>:<st_ino>       decimal; the folder's identity at bind time
+store <absolute canonical path>   the store directory
+machine <32 hex>                  machine-id of the machine that made it
+```
+
+- The first line must be exactly `ledger-binding 1`. Unknown keys are ignored; missing required keys or a malformed `repo-id` make the entry invalid, and invalid entries are skipped.
+- Written by temp file, fsync, rename, directory fsync; the store's `BINDING` before the registry entry. An init that crashes before the registry entry leaves an orphan store directory, never a half-registered repository.
+
+**Finding a repository** from a start directory: walk up its ancestors. At each one, an in-folder `.ledger/` directory or exactly one registry entry whose `folder` equals it is the repository (the nearest wins); both, or several entries, is an error. If no ancestor matches, an entry whose `folder-id` equals an ancestor's `(st_dev, st_ino)` while its recorded `folder` no longer has that identity is taken to be the same folder, moved or renamed: its `folder` is updated (an event `moved` is logged). Opening an external store also requires its `BINDING` to name the same `repo-id`.
+
+**`MACHINE`** (in the store, 32 hex + `\n`): if present, the store opens only on the machine whose `D/machine-id` matches. Written for every external store, and for an in-folder store created inside a synced folder. Not written for ordinary in-folder stores, which stay portable (e.g. on a USB disk).
+
+**Pointer files are deliberately not used.** Nothing is written into the protected folder for an external store, so nothing Ledger-specific is ever synced between machines.
+
+## 11. Remotes and the sync protocol (SYNC-1..8)
+
+Code: `remote.rs` (layout, refs), `sync.rs` (protocol), `transfer.rs` (parallel transfers). Rationale: `ARCHITECTURE.md` §11. This section is written to be modelled (SYNC-1, SYNC-2, SYNC-4 in `formal/`).
+
+### 11.1 Remote layout
+
+A remote is a key space: a directory (`file:///abs/path`) or an S3 bucket and prefix (`s3://bucket/prefix`).
+
+```
+LEDGER-REMOTE          "ledger-remote 1\n"   format marker; readers refuse anything else
+objects/…              exactly the local store's keys (§4, §5, §9):
+  objects/packs/<64 hex>.pack
+  objects/<hh>/<62 hex>.<prefix>
+  objects/<hh>/<62 hex>.c.obao
+refs/<name>            a ref object (§11.2); v1 uses only refs/main
+refs/<name>.lock       file:// only: the ref's lock file (empty)
+```
+
+- Object keys and bytes are **identical** to the local store's: sync never re-encodes. Packs written by a push are new packs (§4 format, key = BLAKE3 of the pack) holding what the remote lacked.
+- Small objects (stored frame < 1 MiB) are only ever packed and large ones only loose, on both sides. Presence of a small object is answered by the remote's pack indexes (read once per transfer: a LIST of `objects/packs/` and two ranged GETs per pack); of a large one by a HEAD.
+- Sync adds **no metadata of its own** (no file names, sizes or paths). A ref names a commit ID, which in an encrypted repository is a keyed hash. The remote does see ref names, object sizes and counts.
+
+### 11.2 Ref object
+
+UTF-8, exactly two lines, each ending in `\n`:
+
+```
+ledger-ref 1
+k_<52 base32 chars>
+```
+
+Readers reject any other first line, a non-commit ID, or extra content. Ref names: `[A-Za-z0-9._/-]`, no empty, `.` or `..` component, no component ending in `.lock`.
+
+### 11.3 Ref compare-and-swap
+
+`cas(name, expected, new)` sets the ref to `new` only if its current value is `expected` (`None` = absent), and otherwise fails without writing.
+
+**`file://`**: open `refs/<name>.lock` (create if needed) and take an exclusive `flock` (released by the kernel if the process dies, so a crash never leaves the ref locked); read `refs/<name>`; if its commit ≠ `expected`, release and fail; else write `refs/.tmp-<name>-<pid>`, fsync, rename onto `refs/<name>`, fsync `refs/`, release. Readers read `refs/<name>` without the lock (rename is atomic).
+
+**`s3://`**: the version token is the object's ETag. *Read* = `HEAD` for the ETag, then `GET` with `If-Match: <etag>` (repeated if it changed in between), so body and token agree. *Create* (`expected = None`) = `PUT` with `If-None-Match: *`. *Replace* = `PUT` with `If-Match: <token read with expected>`. HTTP 412 (or 409 for a concurrent conditional write, or 404 for a deleted ref) = moved: fail. When a remote is first initialised, its server is **probed**: `PUT refs/.cas-probe-<random>` with `If-None-Match: *` twice; the second must be refused, or the remote is refused (a server ignoring the headers would make every CAS unsafe).
+
+**Consistency assumptions.**
+- S3: strong read-after-write consistency for PUT, GET, HEAD and LIST (AWS since 2020; MinIO, R2, moto); conditional PUT atomic per key (AWS since 2024); a successful PUT is durable, so the backend's `sync` is a no-op.
+- `file://`: POSIX rename atomicity, fsync durability, and `flock` honoured by every writer. True on local filesystems; on NFS only where locks are honoured; **not** across a folder replicated by a sync engine (one reason for §11.6).
+- Both CAS forms accept an ABA sequence (A→B→A). Harmless: the ref is where the writer expected it, and I1 holds for any commit a ref names.
+
+### 11.4 Invariants
+
+- **I1 (closure):** a commit present in a remote, or retained in a local store, has its whole closure in that store. Writers store commits only after the rest of the closure is durable there.
+- **I2 (refs):** every ref (remote `main`; local `main` and `remotes/<r>/main`) names a commit whose closure is durable in that store. This is DUR-1 / SYNC-1.
+- Locally, "present" does not imply I1: GC can leave a pruned commit object inside a pack it keeps for other objects. Fetch therefore treats only **retained** commits (reachable from any ref, back to the horizon or a shallow commit) as complete. Trees, manifests and chunks carry no I1 promise: their presence skips a download, never the walk below them.
+- Local GC roots are all refs, including `remotes/*/main`, so a fetched closure is kept until the remote is removed.
+
+### 11.5 Protocol
+
+**Push** (local `main` → remote `refs/main`), holding the repository lock:
+1. Refuse if §11.6 applies. Initialise the remote if empty (marker, CAS probe). `R` := read `refs/main` (value and token). If `R` = `main`: done. If `R`'s commit is not local, or not an ancestor of `main`: **refuse** (diverged; never force; SYNC-2).
+2. Commits to send: walk parents from `main`, stopping at commits the remote has (I1), the local horizon, and shallow commits.
+3. Closure: walk each such commit's tree against its first parent's tree when that parent is on the remote or in this push (entries with equal IDs are skipped, their closure being covered), collecting trees, manifests (with child manifests), chunks, delta bases (from chunk headers, §3.1 rule 5) and the outboards of chunks over 256 KiB.
+4. Upload what the remote lacks, many transfers in flight: large objects and outboards as loose keys (HEAD first); small objects read and verified locally, then packed into new ~32 MiB packs, each PUT once. A failed transfer is retried with exponential backoff while others proceed; if any object still fails, stop **without moving any ref**.
+5. `sync` the remote. Upload the commits (one pack). `sync` again.
+6. `cas(refs/main, R, main)`. If it fails: refuse ("someone else pushed"); the uploaded objects stay (unreferenced, or reused by the next push).
+7. Set `remotes/<r>/main` := `main` (local CAS).
+
+**Fetch** (remote `refs/main` → local `remotes/<r>/main`). Never touches the folder or `main` (SYNC-6).
+1. Refuse if §11.6 applies. `T` := read `refs/main`. If `T` is retained locally: set the tracking ref, done.
+2. Commits: walk parents from `T` while not retained locally; download, verify (§11.7) and hold each in memory. A parent the remote does not hold (pruned there) makes the commit **shallow**.
+3. Trees then manifests, level by level; each level downloaded in parallel and verified before it is stored or read; diffed against the first parent's tree when that parent is retained locally or in this fetch.
+4. Chunks: peek the header of each needed chunk ≥ 1 MiB for its delta base (recursively); download by delta level, bases first, so every delta chunk is verified through a local, verified base. A chunk over 256 KiB brings its outboard if the remote has one; it must equal the outboard rebuilt from the plaintext and is stored first. Packed objects are fetched as coalesced ranged GETs (gaps ≤ 256 KiB, ≤ 8 MiB per request); an object that fails inside a range is retried alone, so it can't fail its neighbours.
+5. If anything failed: `sync` what arrived (all verified, so a rerun skips it) and stop without moving the tracking ref.
+6. `sync`; store the commits; `sync`; record new shallow commits; `cas(remotes/<r>/main, old, T)`.
+
+**Fast-forward** (explicit command): only if `main` is an ancestor of `remotes/<r>/main` (or `main`'s tree is empty) and the folder matches `main` exactly. Apply the diff with restore's atomic writes, CAS `main`, re-scan to verify. Otherwise the user restores `remotes/<r>/main` (a new commit on `main`; nothing is lost) or keeps working; merge is out of scope.
+
+**Shallow commits** (setting `shallow`, space-separated commit IDs): log, verify, GC marking and ancestry checks stop there, as at the horizon.
+
+**Transfer state** (SYNC-7): `<store>/sync-status`, rewritten about every 0.5 s and at the end: `operation`, `state` (`running`, `finished`, `failed`, `refused: remote moved`), `summary`, then one line `state<TAB>object<TAB>reason` per unfinished object (`queued`, `transferring`, `retrying` with attempt and reason, `failed` with reason). Read without the repository lock.
+
+### 11.6 PLAT-4 / SYNC-8
+
+`remote add`, push and fetch refuse when the folder, its store, or a `file://` remote directory is managed by a sync engine (`platform::sync_engine_for`), unless `--allow-cloud-folder` (on `remote add` it is recorded for that remote).
+
+### 11.7 Verification on receipt (SYNC-3)
+
+Every received frame is decoded and checked against its ID before it is stored (`ObjectStore::verify_raw`): structured objects by `BLAKE3(kind ‖ cbor)`, chunks by BLAKE3 of the plaintext, delta chunks decoded through their verified local base. A damaged remote pack index makes that pack unreadable (reported) and its objects missing.
+
+### 11.8 Remote GC (not implemented)
+
+A remote GC must treat every remote ref as a root, preserve I1, and keep unreferenced objects for a grace period longer than any push, since a push's objects are unreferenced until its ref CAS.

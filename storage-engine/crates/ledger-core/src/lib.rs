@@ -3,15 +3,16 @@
 //! See `ARCHITECTURE.md` and `specs/formats.md` in the repository root.
 
 pub mod chunker;
-pub mod cloudsync;
 pub mod delta;
 pub mod diff;
 pub mod frame;
 pub mod gc;
 pub mod id;
 pub mod meta;
+pub mod location;
 pub mod objects;
 pub mod outboard;
+pub mod platform;
 pub mod remote;
 pub mod repo;
 pub mod restore;

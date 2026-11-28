@@ -92,13 +92,10 @@ fn refuses_cloud_synced_folders_unless_overridden() {
 
     // A remote directory inside a synced folder is refused too.
     ok(&plain, &home, &["init"]);
-    let inside = format!("file://{}", home.join("Library/Mobile Documents/com~apple~CloudDocs/bucket").display());
-    let err = fails(&plain, &home, &["remote", "add", "icloud", &inside]);
-    assert!(err.contains("iCloud"), "{err}");
-    // And a push from a folder that became synced after `remote add`.
-    ok(&plain, &home, &["remote", "add", "origin", &url]);
-    fs::write(t.path().join(".dropbox"), "").unwrap();
-    let err = fails(&plain, &home, &["fetch"]);
-    assert!(err.contains("refusing to sync"), "{err}");
-    ok(&plain, &home, &["fetch", "--allow-cloud-folder"]);
+    let inside = format!("file://{}", home.join("Google Drive/bucket").display());
+    let err = fails(&plain, &home, &["remote", "add", "gdrive", &inside]);
+    assert!(err.contains("Google Drive"), "{err}");
+    ok(&plain, &home, &["remote", "add", "gdrive", &inside, "--allow-cloud-folder"]);
+    ok(&plain, &home, &["push", "gdrive"]);
+    ok(&plain, &home, &["fetch", "gdrive"]);
 }
