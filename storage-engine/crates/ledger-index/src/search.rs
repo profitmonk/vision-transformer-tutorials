@@ -10,6 +10,7 @@ use ledger_core::diff::{diff_trees, ChangeKind};
 use ledger_core::id::{Kind, ObjectId};
 use ledger_core::repo::{IgnoreRules, Repo};
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,60 @@ struct Scope {
     unindexed: usize,
 }
 
+/// Commits whose file lists are cached (most recently used).
+const FILE_CACHE_COMMITS: i64 = 8;
+
+/// All files of a commit (before ignore rules), from a small cache in the
+/// index: walking a 5,000-directory tree costs a few hundred ms per query,
+/// and a commit's tree never changes. Only the most recently searched
+/// commits are kept, so the cache stays a few MB.
+fn cached_files(repo: &Repo, db: &IndexDb, commit: &ObjectId) -> Result<Vec<crate::FileRef>> {
+    let key = commit.hash().to_vec();
+    let blob: Option<Vec<u8>> =
+        db.conn.query_row("SELECT files FROM commit_files WHERE commit_id=?1", [&key], |r| r.get(0)).ok();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
+    if let Some(b) = blob.as_deref().and_then(decode_files) {
+        let _ = db.conn.execute("UPDATE commit_files SET used=?2 WHERE commit_id=?1", rusqlite::params![key, now]);
+        return Ok(b);
+    }
+    let files = files_in_tree(repo, &repo.read_commit(commit)?.tree_id(), None)?;
+    let mut b = Vec::new();
+    for f in &files {
+        let p = f.path.as_os_str().as_bytes();
+        b.extend_from_slice(f.manifest.hash());
+        b.extend_from_slice(&f.size.to_le_bytes());
+        b.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        b.extend_from_slice(p);
+    }
+    // A failed cache write (e.g. a concurrent indexer holds the write lock) is harmless.
+    let _ = db.conn.execute(
+        "INSERT OR REPLACE INTO commit_files(commit_id, used, files) VALUES (?1, ?2, ?3)",
+        rusqlite::params![key, now, b],
+    );
+    let _ = db.conn.execute(
+        "DELETE FROM commit_files WHERE commit_id NOT IN (SELECT commit_id FROM commit_files ORDER BY used DESC LIMIT ?1)",
+        [FILE_CACHE_COMMITS],
+    );
+    Ok(files)
+}
+
+fn decode_files(mut b: &[u8]) -> Option<Vec<crate::FileRef>> {
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let h: [u8; 32] = b.get(..32)?.try_into().ok()?;
+        let size = u64::from_le_bytes(b.get(32..40)?.try_into().ok()?);
+        let n = u32::from_le_bytes(b.get(40..44)?.try_into().ok()?) as usize;
+        let p = b.get(44..44 + n)?;
+        out.push(crate::FileRef {
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(p)),
+            manifest: ObjectId::new(Kind::Manifest, h),
+            size,
+        });
+        b = &b[44 + n..];
+    }
+    Some(out)
+}
+
 fn scope(repo: &Repo, db: &IndexDb, o: &SearchOptions) -> Result<Scope> {
     let retained = retained_commits(repo)?;
     let mut only: Option<HashSet<PathBuf>> = None;
@@ -152,8 +207,9 @@ fn scope(repo: &Repo, db: &IndexDb, o: &SearchOptions) -> Result<Scope> {
     let ignore = IgnoreRules::load(repo.root())?;
     let mut paths: HashMap<ObjectId, Vec<PathBuf>> = HashMap::new();
     let mut files = 0;
-    for f in files_in_tree(repo, &repo.read_commit(&commit)?.tree_id(), &ignore)? {
-        if prefix.as_ref().is_some_and(|p| !f.path.starts_with(p))
+    for f in cached_files(repo, db, &commit)? {
+        if ignore.is_ignored(&f.path, false)
+            || prefix.as_ref().is_some_and(|p| !f.path.starts_with(p))
             || glob.as_ref().is_some_and(|g| !g.is_match(&f.path))
             || (!types.is_empty()
                 && !f.path.extension().is_some_and(|e| types.contains(&e.to_string_lossy().to_ascii_lowercase())))
@@ -166,7 +222,7 @@ fn scope(repo: &Repo, db: &IndexDb, o: &SearchOptions) -> Result<Scope> {
     }
     let mut docs = HashMap::new();
     let mut indexed = 0;
-    let mut st = db.conn.prepare("SELECT id, manifest, status, encoding FROM docs")?;
+    let mut st = db.conn.prepare_cached("SELECT id, manifest, status, encoding FROM docs")?;
     let rows = st.query_map([], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
     })?;
@@ -221,7 +277,7 @@ fn semantic(db: &IndexDb, sc: &Scope, emb: &dyn Embedder, q: &str, want: usize) 
     }
     let qb = binarize(&qv);
     // Max-heap on distance keeps the RERANK nearest.
-    let mut heap: BinaryHeap<(u32, i64, i64)> = BinaryHeap::new();
+    let mut heap: BinaryHeap<(u32, i64, i64, Vec<u8>)> = BinaryHeap::new();
     let mut st = db.conn.prepare_cached("SELECT id, doc, bits FROM vec_bin")?;
     let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
@@ -235,19 +291,27 @@ fn semantic(db: &IndexDb, sc: &Scope, emb: &dyn Embedder, q: &str, want: usize) 
         }
         let d = hamming(bits, &qb);
         if heap.len() < RERANK {
-            heap.push((d, r.get(0)?, doc));
+            heap.push((d, r.get(0)?, doc, bits.to_vec()));
         } else if d < heap.peek().unwrap().0 {
             heap.pop();
-            heap.push((d, r.get(0)?, doc));
+            heap.push((d, r.get(0)?, doc, bits.to_vec()));
         }
     }
+    // Re-rank: exact-ish with int8 vectors where stored, else the float
+    // query against the stored sign vector (asymmetric binary scoring).
     let mut get = db.conn.prepare_cached("SELECT scale, q FROM vec_q8 WHERE id=?1")?;
     let mut scored = Vec::with_capacity(heap.len());
-    for (_, pid, doc) in heap {
-        let (scale, q): (f64, Vec<u8>) = get.query_row([pid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        if q.len() == qv.len() {
-            scored.push((pid, doc, dot_i8(&qv, scale as f32, &q) as f64));
-        }
+    let norm = (qv.len() as f32).sqrt();
+    for (_, pid, doc, bits) in heap {
+        let q8: Option<(f64, Vec<u8>)> = get.query_row([pid], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        let s = match q8 {
+            Some((scale, q)) if q.len() == qv.len() => dot_i8(&qv, scale as f32, &q),
+            _ => {
+                let dot: f32 = qv.iter().enumerate().map(|(i, x)| if bits[i / 8] >> (i % 8) & 1 == 1 { *x } else { -*x }).sum();
+                dot / norm
+            }
+        };
+        scored.push((pid, doc, s as f64));
     }
     scored.sort_by(|a, b| b.2.total_cmp(&a.2));
     scored.truncate(want);

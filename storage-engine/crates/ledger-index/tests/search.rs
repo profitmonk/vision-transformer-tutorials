@@ -84,6 +84,21 @@ fn index_and_keyword_search_with_lines_and_snippets() {
 }
 
 #[test]
+fn int8_and_binary_vectors_agree_on_the_best_match() {
+    let (_d, repo) = fixture();
+    let mut db = open_db(&repo);
+    index(&repo, &mut db, Some(&EMB), &IndexOptions { int8_vectors: true, ..Default::default() }).unwrap();
+    let n: i64 = db.conn.query_row("SELECT count(*) FROM vec_q8", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 3);
+    let sem = SearchOptions { mode: Mode::Semantic, ..Default::default() };
+    let with_int8 = find(&repo, &db, "quantum flux capacitor", sem.clone());
+    db.conn.execute("DELETE FROM vec_q8", []).unwrap();
+    let binary = find(&repo, &db, "quantum flux capacitor", sem);
+    assert_eq!(with_int8[0].path, binary[0].path);
+    assert_eq!(paths(&binary)[0], "src/lib.rs");
+}
+
+#[test]
 fn time_travel_finds_deleted_file_only_as_of_earlier_commit() {
     let (d, mut repo) = fixture();
     write(d.path(), "old/plan.txt", "The secret rendezvous is at the lighthouse.\n");

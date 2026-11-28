@@ -43,6 +43,9 @@ pub struct IndexArgs {
     /// Stop after this many seconds; the next run continues.
     #[arg(long)]
     time_limit: Option<u64>,
+    /// Also store int8 vectors for exact re-ranking (about 8x larger vector store).
+    #[arg(long)]
+    int8_vectors: bool,
     /// Show what the index holds and exit.
     #[arg(long)]
     stats: bool,
@@ -153,6 +156,7 @@ pub fn index_cmd(dir: &Path, a: IndexArgs) -> Result<()> {
         commit,
         max_file_bytes: a.max_file_size,
         time_limit: a.time_limit.map(Duration::from_secs),
+        int8_vectors: a.int8_vectors,
         ..Default::default()
     };
     let r = index(&repo, &mut db, emb.as_deref(), &opts)?;

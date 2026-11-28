@@ -85,14 +85,14 @@ pub struct FileRef {
 /// Trees are already free of ignored paths, since snapshot never records
 /// them; filtering again with the current rules also hides files that were
 /// snapshotted before the user added a rule for them.
-pub fn files_in_tree(repo: &Repo, tree: &ObjectId, ignore: &IgnoreRules) -> Result<Vec<FileRef>> {
+pub fn files_in_tree(repo: &Repo, tree: &ObjectId, ignore: Option<&IgnoreRules>) -> Result<Vec<FileRef>> {
     let mut out = Vec::new();
     let mut stack = vec![(PathBuf::new(), *tree)];
     while let Some((prefix, t)) = stack.pop() {
         for e in repo.read_tree(&t)?.entries {
             let path = prefix.join(std::ffi::OsStr::from_bytes(&e.name));
             let is_dir = e.kind == EntryKind::Dir;
-            if ignore.is_ignored(&path, is_dir) {
+            if ignore.is_some_and(|i| i.is_ignored(&path, is_dir)) {
                 continue;
             }
             match (e.kind, e.object_id()) {
@@ -144,11 +144,15 @@ pub struct IndexOptions {
     pub overlap_bytes: usize,
     /// Stop after this long (the rest is picked up by the next run).
     pub time_limit: Option<Duration>,
+    /// Also store int8 vectors (512 B/passage at 512 dims) for exact
+    /// re-ranking. Off by default: sign bits alone (64 B) re-ranked against
+    /// the float query lose little quality and keep the index ~8x smaller.
+    pub int8_vectors: bool,
 }
 
 impl Default for IndexOptions {
     fn default() -> Self {
-        Self { commit: None, max_file_bytes: 4 << 20, passage_bytes: 1536, overlap_bytes: 192, time_limit: None }
+        Self { commit: None, max_file_bytes: 4 << 20, passage_bytes: 1536, overlap_bytes: 192, time_limit: None, int8_vectors: false }
     }
 }
 
@@ -167,8 +171,11 @@ pub struct IndexReport {
     pub elapsed: Duration,
 }
 
+/// Sign bits, int8 scale, int8 values.
+type QuantVec = (Vec<u8>, f32, Vec<u8>);
+
 enum Outcome {
-    Text { encoding: extract::Encoding, passages: Vec<(extract::Passage, String, Option<(Vec<u8>, f32, Vec<u8>)>)> },
+    Text { encoding: extract::Encoding, passages: Vec<(extract::Passage, String, Option<QuantVec>)> },
     Skipped(Skip),
     Error(String),
 }
@@ -213,7 +220,7 @@ fn process(
                 let t = text[ps.start..ps.end].to_string();
                 let v = emb.map(|e| {
                     let v = e.embed(&t);
-                    let (scale, q) = quantize_i8(&v);
+                    let (scale, q) = if opts.int8_vectors { quantize_i8(&v) } else { (0.0, vec![]) };
                     (binarize(&v), scale, q)
                 });
                 (ps, t, v)
@@ -284,7 +291,9 @@ fn write_batch(db: &mut IndexDb, batch: Vec<Processed>, emb: Option<&dyn Embedde
             r.text_bytes += text.len() as u64;
             if let Some((bits, scale, q)) = v {
                 ins_b.execute(params![pid, doc, bits])?;
-                ins_q.execute(params![pid, scale as f64, q])?;
+                if !q.is_empty() {
+                    ins_q.execute(params![pid, scale as f64, q])?;
+                }
             }
         }
     }

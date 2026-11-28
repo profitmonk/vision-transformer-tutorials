@@ -47,7 +47,8 @@ impl IndexDb {
                  text, content='', contentless_delete=1,
                  tokenize='porter unicode61 remove_diacritics 2');
              CREATE TABLE IF NOT EXISTS vec_bin (id INTEGER PRIMARY KEY, doc INTEGER NOT NULL, bits BLOB NOT NULL);
-             CREATE TABLE IF NOT EXISTS vec_q8 (id INTEGER PRIMARY KEY, scale REAL NOT NULL, q BLOB NOT NULL);",
+             CREATE TABLE IF NOT EXISTS vec_q8 (id INTEGER PRIMARY KEY, scale REAL NOT NULL, q BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS commit_files (commit_id BLOB PRIMARY KEY, used INTEGER NOT NULL, files BLOB NOT NULL);",
         )?;
         let db = Self { conn };
         match db.get("schema")? {
