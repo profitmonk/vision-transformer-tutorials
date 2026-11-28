@@ -3,7 +3,8 @@
 //! 1. **Retention** picks a *horizon*: the oldest commit to keep. History before
 //!    it is pruned. Commits are never rewritten; the horizon is recorded in the
 //!    metadata store and `log` stops there.
-//! 2. **Mark** everything reachable from retained commits.
+//! 2. **Mark** everything reachable from retained commits, including the
+//!    bases of delta chunks.
 //! 3. **Sweep**: delete unmarked loose objects, delete packs with no live
 //!    objects, and compact packs that are mostly garbage. Compaction writes and
 //!    syncs the new pack *before* deleting the old one, so a crash at any point
@@ -13,6 +14,7 @@ use crate::id::{Kind, ObjectId};
 use crate::meta::SessionStatus;
 use crate::objects::EntryKind;
 use crate::repo::Repo;
+use crate::store::MIN_DELTA_CHUNK;
 use crate::verify::retained_commits;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -83,9 +85,29 @@ fn mark_manifest(repo: &Repo, id: ObjectId, live: &mut HashSet<ObjectId>) -> Res
         return Ok(());
     }
     let m = repo.read_manifest(&id)?;
-    live.extend(m.chunks.iter().map(|c| ObjectId::new(Kind::Chunk, c.hash)));
+    for c in &m.chunks {
+        let cid = ObjectId::new(Kind::Chunk, c.hash);
+        if live.insert(cid) && c.len >= MIN_DELTA_CHUNK {
+            mark_delta_bases(repo, cid, live)?;
+        }
+    }
     for c in m.children {
         mark_manifest(repo, ObjectId::new(Kind::Manifest, c.hash), live)?;
+    }
+    Ok(())
+}
+
+/// Mark the delta chain under a chunk (§5.4). Only chunks of at least
+/// MIN_DELTA_CHUNK can be deltas, so smaller ones are never peeked at. A base
+/// that is already live had its own chain marked when it became live (or is
+/// too small to have one), so the walk stops there.
+fn mark_delta_bases(repo: &Repo, chunk: ObjectId, live: &mut HashSet<ObjectId>) -> Result<()> {
+    let mut next = repo.store.peek_chunk(&chunk)?.1;
+    while let Some(base) = next {
+        if !live.insert(base) {
+            break;
+        }
+        next = repo.store.peek_chunk(&base)?.1;
     }
     Ok(())
 }

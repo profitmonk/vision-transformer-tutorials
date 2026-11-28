@@ -3,6 +3,7 @@
 use crate::id::{Kind, ObjectId};
 use crate::objects::EntryKind;
 use crate::repo::Repo;
+use crate::store::MIN_DELTA_CHUNK;
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -76,9 +77,21 @@ fn verify_manifest(repo: &Repo, id: &ObjectId, seen: &mut HashSet<ObjectId>, r: 
     for c in &m.chunks {
         let cid = ObjectId::new(Kind::Chunk, c.hash);
         if seen.insert(cid) {
+            // For a delta chunk this decodes and hash-checks the whole chain.
             let data = repo.store.get_chunk(&cid)?;
             r.chunks += 1;
             r.chunk_bytes += data.len() as u64;
+            if c.len >= MIN_DELTA_CHUNK {
+                // Count the chain's bases as verified (and reachable) without
+                // decoding them again. As in GC, stop at a base already seen.
+                let mut next = repo.store.peek_chunk(&cid)?.1;
+                while let Some(base) = next.filter(|b| seen.insert(*b)) {
+                    let (len, b) = repo.store.peek_chunk(&base)?;
+                    r.chunks += 1;
+                    r.chunk_bytes += len;
+                    next = b;
+                }
+            }
         }
     }
     for child in &m.children {

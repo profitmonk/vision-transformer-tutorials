@@ -3,7 +3,7 @@
 //! If any of these fail, the on-disk format changed. That requires a format
 //! version bump and a migration, never a silent update of the expected values.
 
-use ledger_core::frame::{encode_chunk, Stage};
+use ledger_core::frame::{decode_delta_chunk, encode_chunk, encode_delta_chunk, Stage};
 use ledger_core::objects::{Author, ChunkRef, Commit, EntryKind, Manifest, Tree, TreeEntry};
 use ledger_core::ObjectId;
 
@@ -76,9 +76,48 @@ fn chunk_frame_layout() {
     assert_eq!(hex(&enc), PINNED_FRAME_HELLO);
 }
 
+/// Delta vector (§3, `xor` stage): base is bytes 0, 7, 14, … (mod 256); the
+/// target differs from it in two bytes.
+fn delta_sample() -> (Vec<u8>, Vec<u8>) {
+    let base: Vec<u8> = (0..64u32).map(|i| (i * 7) as u8).collect();
+    let mut target = base.clone();
+    target[10] ^= 0x01;
+    target[41] ^= 0x80;
+    (base, target)
+}
+
+fn delta_stages() -> [Stage; 2] {
+    [Stage::ByteGroup(2), Stage::Zstd(3)]
+}
+
+#[test]
+fn delta_frame_layout() {
+    let (base, target) = delta_sample();
+    let base_id = ObjectId::for_chunk(&base);
+    assert_eq!(base_id.to_string(), PINNED_DELTA_BASE_ID);
+    assert_eq!(ObjectId::for_chunk(&target).to_string(), PINNED_DELTA_TARGET_ID);
+    // The pinned frame must keep decoding, whatever zstd version wrote it.
+    let pinned = unhex(PINNED_DELTA_FRAME);
+    assert_eq!(decode_delta_chunk(&pinned, &base).unwrap(), target);
+    // Today's encoder writes the same header and pipeline (the zstd bytes
+    // after it are not pinned: encoders may differ across zstd versions).
+    let enc = encode_delta_chunk(&target, &base_id, &base, &delta_stages(), None).unwrap();
+    assert_eq!(hex(&enc[..PINNED_DELTA_HEADER.len() / 2]), PINNED_DELTA_HEADER);
+    assert_eq!(decode_delta_chunk(&enc, &base).unwrap(), target);
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
 #[test]
 #[ignore]
 fn print_vectors() {
+    let (base, target) = delta_sample();
+    let enc = encode_delta_chunk(&target, &ObjectId::for_chunk(&base), &base, &delta_stages(), None).unwrap();
+    println!("d base  {}", ObjectId::for_chunk(&base));
+    println!("d id    {}", ObjectId::for_chunk(&target));
+    println!("d frame {}", hex(&enc));
     println!("chunk   {}", ObjectId::for_chunk(b"hello"));
     println!("m cbor  {}", hex(&sample_manifest().encode()));
     println!("m id    {}", sample_manifest().id());
@@ -95,3 +134,8 @@ const PINNED_TREE_CBOR: &str = "820181864968656c6c6f2e747874001901a4055820f2efec
 const PINNED_TREE_ID: &str = "t_xdnsjckxnka6kxz3vxkvwjwztae5s5v3tbeohmed7dj44iwmqo3q";
 const PINNED_COMMIT_ID: &str = "k_sb27nz4njzqbuonjuxtxn7oxqqgvnvsdc5mngveo2uof75vie4ra";
 const PINNED_FRAME_HELLO: &str = "4c474332010000000500000005000000000000000100800100000000000000000000000500000068656c6c6f";
+const PINNED_DELTA_BASE_ID: &str = "c_sgdz5pu4xqnqhz6rj3vqkkwohml4mzsbmcmlkrpswbymqyslzffa";
+const PINNED_DELTA_TARGET_ID: &str = "c_o5fgiqyhjdv5iuvdrdgemeg6vwluo53azm57purvvenvhm2lg46a";
+const PINNED_DELTA_FRAME: &str = "4c474332010000004000000040000000000000003400838263786f72582091879ebe9cbc1b03e7d14eeb052ace3b17c666416098b545f2b070c8624bc94a826262670282647a737464030100000000000000000000001a00000028b52ffd20408d000048000000000001008000020060c39ac008";
+/// The pinned frame up to and including `frame_count` (78 bytes).
+const PINNED_DELTA_HEADER: &str = "4c474332010000004000000040000000000000003400838263786f72582091879ebe9cbc1b03e7d14eeb052ace3b17c666416098b545f2b070c8624bc94a826262670282647a7374640301000000";

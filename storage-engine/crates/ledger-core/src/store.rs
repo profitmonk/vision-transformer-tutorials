@@ -409,20 +409,19 @@ impl ObjectStore {
         Ok(PutChunk { id, new, stored_len: if new { enc.len() as u64 } else { 0 } })
     }
 
-    /// Read and fully verify a chunk.
+    /// Read and fully verify a chunk (and, for a delta chunk, every base in its chain).
     pub fn get_chunk(&self, id: &ObjectId) -> Result<Vec<u8>> {
-        let raw = self.get_raw(id)?;
-        let plain = frame::decode_chunk(&raw).with_context(|| format!("decoding {id}"))?;
-        if ObjectId::for_chunk(&plain) != *id {
-            bail!("integrity error: chunk {id} does not match its hash");
-        }
-        Ok(plain)
+        self.get_chunk_within(id, MAX_DELTA_DEPTH)
     }
 
     /// Read a byte range of a chunk, decoding only the frames needed.
     /// Not yet verified (Bao outboards, §3.1, are planned).
     pub fn get_chunk_range(&self, id: &ObjectId, start: u64, len: u64) -> Result<Vec<u8>> {
-        frame::decode_range(&self.get_raw(id)?, start, len)
+        let raw = self.get_raw(id)?;
+        if frame::parse_header(&raw)?.delta_base().is_some() {
+            return self.delta_chunk_range(id, start, len);
+        }
+        frame::decode_range(&raw, start, len)
     }
 
     /// Store a structured object (manifest, tree, commit) zstd-compressed.
@@ -490,6 +489,139 @@ impl ObjectStore {
 
     pub fn delete_loose(&self, id: &ObjectId) -> Result<()> {
         self.backend.delete(&object_key(id))
+    }
+}
+
+// ----- delta chunks (ARCHITECTURE.md §5.4, specs/formats.md §3) -----
+//
+// A delta chunk's frames are XORed with a base chunk's plaintext before
+// compression. Reading one means reading (and verifying) its base first, so
+// decoding lives here rather than in `frame`. Chains are capped at
+// MAX_DELTA_DEPTH hops: writers never exceed it and readers refuse deeper
+// chains, which bounds read amplification (and rules out cycles).
+
+/// Most delta hops from a chunk to a chunk stored without delta.
+pub const MAX_DELTA_DEPTH: usize = 4;
+
+/// A delta must be at least this much smaller (percent) than the same chunk
+/// encoded without delta, or the chunk is stored without one: a delta costs a
+/// base read on every access and keeps the base alive.
+pub const MIN_DELTA_SAVING_PERCENT: usize = 10;
+
+/// Chunks shorter than this are never stored as deltas. This is what keeps
+/// GC cheap *and* correct: GC must find the base of every live delta chunk,
+/// and a delta chunk can be shared by any manifest that contains the same
+/// bytes, whatever its profile (a renamed copy of a small `.pt` file, say).
+/// So GC and verify peek at the header of every live chunk of at least this
+/// size: at most one small ranged read per MiB of live data, and none for the
+/// small files that make up most of a document folder.
+pub const MIN_DELTA_CHUNK: u64 = 1024 * 1024;
+
+impl ObjectStore {
+    /// Read and verify a chunk, following at most `hops` delta bases.
+    fn get_chunk_within(&self, id: &ObjectId, hops: usize) -> Result<Vec<u8>> {
+        let raw = self.get_raw(id)?;
+        let plain = match frame::parse_header(&raw).with_context(|| format!("decoding {id}"))?.delta_base() {
+            None => frame::decode_chunk(&raw),
+            Some(_) if hops == 0 => bail!("delta chain longer than {MAX_DELTA_DEPTH}"),
+            Some(base) => {
+                let base_plain = self.get_chunk_within(&base, hops - 1)?;
+                frame::decode_delta_chunk(&raw, &base_plain)
+            }
+        }
+        .with_context(|| format!("decoding {id}"))?;
+        if ObjectId::for_chunk(&plain) != *id {
+            bail!("integrity error: chunk {id} does not match its hash");
+        }
+        Ok(plain)
+    }
+
+    /// Range read of a delta chunk. v1 decodes (and verifies) the whole chunk:
+    /// per-frame decoding would need the matching range of every base in the
+    /// chain, which is left for when range reads are verified (Bao).
+    fn delta_chunk_range(&self, id: &ObjectId, start: u64, len: u64) -> Result<Vec<u8>> {
+        let plain = self.get_chunk(id)?;
+        let end = start.checked_add(len).filter(|&e| e <= plain.len() as u64).ok_or_else(|| anyhow!("range out of bounds"))?;
+        Ok(plain[start as usize..end as usize].to_vec())
+    }
+
+    /// The first [`frame::HEADER_PEEK_LEN`] bytes of a stored object (fewer if
+    /// it is shorter), with one small ranged read.
+    fn raw_prefix(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        let n = frame::HEADER_PEEK_LEN;
+        {
+            let p = self.pending.lock().unwrap();
+            if let Some(&(off, len)) = p.ids.get(id) {
+                let off = off as usize;
+                return Ok(p.buf[off..off + (len as usize).min(n)].to_vec());
+            }
+        }
+        let loc = self.index.read().unwrap().get(id).cloned();
+        match loc {
+            Some(l) => self.backend.get_range(&l.pack, l.offset, (l.len as u64).min(n as u64)),
+            // Loose objects are at least LOOSE_THRESHOLD bytes, so n bytes always exist.
+            None => self.backend.get_range(&object_key(id), 0, n as u64).with_context(|| format!("object {id} not found")),
+        }
+    }
+
+    /// A chunk's plaintext length and, for a delta chunk, its base, read from
+    /// the header alone: no decoding and no hash check. GC, verify and the
+    /// writer's depth check use this.
+    pub fn peek_chunk(&self, id: &ObjectId) -> Result<(u64, Option<ObjectId>)> {
+        let (raw_len, stages) = match frame::peek_header(&self.raw_prefix(id)?) {
+            Ok(h) => h,
+            // A pipeline longer than the peek: parse the full header instead.
+            Err(_) => {
+                let h = frame::parse_header(&self.get_raw(id)?).with_context(|| format!("decoding {id}"))?;
+                (h.raw_len, h.stages)
+            }
+        };
+        Ok((raw_len, frame::delta_base_of(&stages)))
+    }
+
+    /// Number of delta hops from `id` to a chunk stored without delta.
+    /// Stops counting past [`MAX_DELTA_DEPTH`].
+    pub fn delta_depth(&self, id: &ObjectId) -> Result<usize> {
+        let (mut cur, mut depth) = (*id, 0);
+        while depth <= MAX_DELTA_DEPTH {
+            match self.peek_chunk(&cur)?.1 {
+                Some(b) => (cur, depth) = (b, depth + 1),
+                None => break,
+            }
+        }
+        Ok(depth)
+    }
+
+    /// Store a chunk, as a delta against chunk `base` if that is allowed and
+    /// pays off: the chunk must be at least [`MIN_DELTA_CHUNK`], the base's
+    /// chain must leave room under [`MAX_DELTA_DEPTH`], and the delta must
+    /// save [`MIN_DELTA_SAVING_PERCENT`] over the plain encoding. Both
+    /// encodings are tried, in parallel, on the whole chunk: a first-frame
+    /// trial would be cheaper but misjudges chunks that straddle a changed
+    /// and an unchanged tensor. Returns whether a delta was stored.
+    pub fn put_chunk_delta(
+        &self,
+        plain: &[u8],
+        stages: &[Stage],
+        frame_size: Option<u32>,
+        base: &ObjectId,
+    ) -> Result<(PutChunk, bool)> {
+        let id = ObjectId::for_chunk(plain);
+        if (plain.len() as u64) < MIN_DELTA_CHUNK || self.has(&id)? || self.delta_depth(base)? >= MAX_DELTA_DEPTH {
+            return Ok((self.put_chunk(plain, stages, frame_size)?, false));
+        }
+        let base_plain = self.get_chunk(base)?;
+        let (full, delta) = rayon::join(
+            || frame::encode_chunk(plain, stages, frame_size),
+            || frame::encode_delta_chunk(plain, base, &base_plain, stages, frame_size),
+        );
+        let (full, delta) = (full?, delta?);
+        // If the delta pipeline didn't compress, the encoder dropped it and
+        // `delta` is raw, which can never pass this test.
+        let use_delta = delta.len() * 100 <= full.len() * (100 - MIN_DELTA_SAVING_PERCENT);
+        let enc = if use_delta { delta } else { full };
+        let new = self.put_encoded(id, &enc, false)?;
+        Ok((PutChunk { id, new, stored_len: if new { enc.len() as u64 } else { 0 } }, use_delta && new))
     }
 }
 
@@ -609,6 +741,47 @@ mod tests {
         let s = ObjectStore::local(dir.path()).unwrap();
         assert_eq!(s.get_chunk(&a).unwrap(), b"keep me");
         assert_eq!(s.all_ids().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn readers_refuse_chains_deeper_than_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ObjectStore::local(dir.path()).unwrap();
+        let stages = [Stage::ByteGroup(2), Stage::Zstd(3)];
+        // Writers never build this: chunk k is a delta against chunk k-1, for
+        // k up to MAX_DELTA_DEPTH + 1.
+        let mut plain = vec![0u8; 2 * LOOSE_THRESHOLD];
+        blake3::Hasher::new().update(b"chain").finalize_xof().fill(&mut plain);
+        let mut ids = vec![s.put_chunk(&plain, &stages, Some(frame::LARGE_FRAME_SIZE)).unwrap().id];
+        let mut plains = vec![plain.clone()];
+        for k in 1..=MAX_DELTA_DEPTH + 1 {
+            plain[k * 1000] ^= 0xff;
+            let id = ObjectId::for_chunk(&plain);
+            let base = ids.last().unwrap();
+            let enc = frame::encode_delta_chunk(&plain, base, plains.last().unwrap(), &stages, Some(frame::LARGE_FRAME_SIZE))
+                .unwrap();
+            assert!(s.put_encoded(id, &enc, false).unwrap());
+            ids.push(id);
+            plains.push(plain.clone());
+        }
+        assert_eq!(s.delta_depth(&ids[MAX_DELTA_DEPTH]).unwrap(), MAX_DELTA_DEPTH);
+        assert_eq!(s.get_chunk(&ids[MAX_DELTA_DEPTH]).unwrap(), plains[MAX_DELTA_DEPTH]);
+        assert_eq!(s.get_chunk_range(&ids[2], 1990, 20).unwrap(), &plains[2][1990..2010]);
+        let deep = format!("{:#}", s.get_chunk(&ids[MAX_DELTA_DEPTH + 1]).unwrap_err());
+        assert!(deep.contains("delta chain longer"), "{deep}");
+        // The writer won't extend a full chain.
+        plain[1] ^= 1;
+        let (_, delta) = s.put_chunk_delta(&plain, &stages, Some(frame::LARGE_FRAME_SIZE), &ids[MAX_DELTA_DEPTH]).unwrap();
+        assert!(!delta);
+
+        // A damaged base fails every chunk built on it.
+        s.sync().unwrap();
+        let p = dir.path().join(object_key(&ids[0]));
+        let mut raw = fs::read(&p).unwrap();
+        let n = raw.len();
+        raw[n - 1] ^= 1;
+        fs::write(&p, raw).unwrap();
+        assert!(s.get_chunk(&ids[1]).is_err());
     }
 
     #[test]

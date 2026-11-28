@@ -20,7 +20,14 @@
 //! table        frame_count × (offset u64, len u32), offsets relative to data start
 //! data         frames
 //! ```
+//!
+//! A **delta chunk** (§5.4) starts its pipeline with `["xor", <base hash>]`:
+//! each frame's plaintext was XORed with the base chunk's plaintext at the same
+//! offsets before the other stages ran. Decoding needs the base's plaintext, so
+//! [`decode_chunk`] refuses delta chunks; `ObjectStore::get_chunk` fetches and
+//! verifies the base, then calls [`decode_delta_chunk`].
 
+use crate::id::{Kind, ObjectId};
 use crate::objects::{from_cbor, to_cbor};
 use anyhow::{anyhow, bail, Result};
 use ciborium::value::{Integer, Value};
@@ -40,6 +47,10 @@ pub enum Stage {
     ByteGroup(u8),
     /// zstd at the given level.
     Zstd(i32),
+    /// XOR with the plaintext of the base chunk (by hash) at the same offsets.
+    /// Only valid as the first stage. Where the base is shorter than the
+    /// chunk, the remaining bytes are XORed with zero, i.e. kept as they are.
+    Xor([u8; 32]),
 }
 
 fn encode_pipeline(stages: &[Stage]) -> Vec<u8> {
@@ -55,6 +66,7 @@ fn encode_pipeline(stages: &[Stage]) -> Vec<u8> {
                     Value::Text("zstd".into()),
                     Value::Integer(Integer::from(*l)),
                 ]),
+                Stage::Xor(h) => Value::Array(vec![Value::Text("xor".into()), Value::Bytes(h.to_vec())]),
             })
             .collect(),
     );
@@ -66,9 +78,19 @@ fn decode_pipeline(b: &[u8]) -> Result<Vec<Stage>> {
     let stages = v.as_array().ok_or_else(|| anyhow!("pipeline must be an array"))?;
     stages
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(i, s)| {
             let f = s.as_array().ok_or_else(|| anyhow!("stage must be an array"))?;
             let name = f.first().and_then(|v| v.as_text()).ok_or_else(|| anyhow!("stage name"))?;
+            if name == "xor" {
+                // XOR works on plaintext offsets, so it can only be the first stage.
+                if i != 0 {
+                    bail!("xor must be the first pipeline stage");
+                }
+                let h = f.get(1).and_then(|v| v.as_bytes()).ok_or_else(|| anyhow!("xor needs a base hash"))?;
+                let h = h.as_slice().try_into().map_err(|_| anyhow!("xor base hash must be 32 bytes"))?;
+                return Ok(Stage::Xor(h));
+            }
             let param = f
                 .get(1)
                 .and_then(|v| v.as_integer())
@@ -113,23 +135,46 @@ pub fn byte_ungroup(data: &[u8], n: usize) -> Vec<u8> {
     out
 }
 
-fn apply(data: &[u8], stages: &[Stage]) -> Result<Vec<u8>> {
+/// XOR `data` with `base` in place; bytes past the end of `base` are unchanged.
+/// XOR is its own inverse, so this both applies and undoes the stage.
+pub fn xor_with(data: &mut [u8], base: &[u8]) {
+    for (d, b) in data.iter_mut().zip(base) {
+        *d ^= b;
+    }
+}
+
+/// The part of `base` that lines up with plaintext bytes `[start, start+len)`.
+fn base_slice(base: &[u8], start: usize, len: usize) -> &[u8] {
+    &base[start.min(base.len())..(start + len).min(base.len())]
+}
+
+/// `base` is the base chunk's plaintext for this frame's byte range (possibly
+/// shorter, or empty); only the `xor` stage reads it.
+fn apply(data: &[u8], stages: &[Stage], base: &[u8]) -> Result<Vec<u8>> {
     let mut cur = data.to_vec();
     for s in stages {
         cur = match s {
             Stage::ByteGroup(n) => byte_group(&cur, *n as usize),
             Stage::Zstd(l) => zstd::bulk::compress(&cur, *l)?,
+            Stage::Xor(_) => {
+                xor_with(&mut cur, base);
+                cur
+            }
         };
     }
     Ok(cur)
 }
 
-fn unapply(data: &[u8], stages: &[Stage], raw_len: usize) -> Result<Vec<u8>> {
+fn unapply(data: &[u8], stages: &[Stage], raw_len: usize, base: &[u8]) -> Result<Vec<u8>> {
     let mut cur = data.to_vec();
     for s in stages.iter().rev() {
         cur = match s {
             Stage::ByteGroup(n) => byte_ungroup(&cur, *n as usize),
             Stage::Zstd(_) => zstd::bulk::decompress(&cur, raw_len)?,
+            Stage::Xor(_) => {
+                xor_with(&mut cur, base);
+                cur
+            }
         };
     }
     if cur.len() != raw_len {
@@ -143,17 +188,37 @@ fn unapply(data: &[u8], stages: &[Stage], raw_len: usize) -> Result<Vec<u8>> {
 /// `frame_size = None` stores the chunk as a single frame (doc profile).
 /// Returns the encoded bytes; compression is dropped if it doesn't pay (§5.4).
 pub fn encode_chunk(plain: &[u8], stages: &[Stage], frame_size: Option<u32>) -> Result<Vec<u8>> {
+    encode_frames(plain, stages.to_vec(), frame_size, &[])
+}
+
+/// Encode plaintext as a delta chunk against `base`, the plaintext of chunk
+/// `base_id`: the pipeline becomes `[xor(base_id), stages…]`.
+///
+/// As with [`encode_chunk`], if the pipeline saves under 5% on the first frame
+/// it is dropped entirely and the result is an ordinary raw chunk.
+pub fn encode_delta_chunk(
+    plain: &[u8],
+    base_id: &ObjectId,
+    base: &[u8],
+    stages: &[Stage],
+    frame_size: Option<u32>,
+) -> Result<Vec<u8>> {
+    let mut pipeline = vec![Stage::Xor(*base_id.hash())];
+    pipeline.extend_from_slice(stages);
+    encode_frames(plain, pipeline, frame_size, base)
+}
+
+fn encode_frames(plain: &[u8], mut stages: Vec<Stage>, frame_size: Option<u32>, base: &[u8]) -> Result<Vec<u8>> {
     let fs = match frame_size {
         Some(fs) if (fs as usize) < plain.len() => fs as usize,
         _ => plain.len().max(1),
     };
     let slices: Vec<&[u8]> = if plain.is_empty() { vec![] } else { plain.chunks(fs).collect() };
 
-    let mut stages = stages.to_vec();
     let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(slices.len());
     if !stages.is_empty() {
         if let Some(first) = slices.first() {
-            let trial = apply(first, &stages)?;
+            let trial = apply(first, &stages, base_slice(base, 0, first.len()))?;
             if trial.len() * 100 > first.len() * (100 - MIN_SAVING_PERCENT) {
                 stages.clear();
             } else {
@@ -161,8 +226,8 @@ pub fn encode_chunk(plain: &[u8], stages: &[Stage], frame_size: Option<u32>) -> 
             }
         }
     }
-    for s in slices.iter().skip(encoded.len()) {
-        encoded.push(apply(s, &stages)?);
+    for (i, s) in slices.iter().enumerate().skip(encoded.len()) {
+        encoded.push(apply(s, &stages, base_slice(base, i * fs, s.len()))?);
     }
 
     let pipe = encode_pipeline(&stages);
@@ -206,24 +271,42 @@ fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     Ok(s)
 }
 
-pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
-    let mut p = 0;
-    if take(b, &mut p, 4)? != MAGIC {
+/// Parse the fixed fields and the pipeline: `(frame_size, raw_len, stages)`.
+fn parse_prefix(b: &[u8], p: &mut usize) -> Result<(u32, u64, Vec<Stage>)> {
+    if take(b, p, 4)? != MAGIC {
         bail!("bad chunk magic");
     }
-    let version = take(b, &mut p, 1)?[0];
+    let version = take(b, p, 1)?[0];
     if version != VERSION {
         bail!("chunk version {version} not supported");
     }
-    let flags = take(b, &mut p, 1)?[0];
+    let flags = take(b, p, 1)?[0];
     if flags & 1 != 0 {
         bail!("encrypted chunks are not supported in this build");
     }
-    take(b, &mut p, 2)?;
-    let frame_size = u32::from_le_bytes(take(b, &mut p, 4)?.try_into()?);
-    let raw_len = u64::from_le_bytes(take(b, &mut p, 8)?.try_into()?);
-    let pipe_len = u16::from_le_bytes(take(b, &mut p, 2)?.try_into()?) as usize;
-    let stages = decode_pipeline(take(b, &mut p, pipe_len)?)?;
+    take(b, p, 2)?;
+    let frame_size = u32::from_le_bytes(take(b, p, 4)?.try_into()?);
+    let raw_len = u64::from_le_bytes(take(b, p, 8)?.try_into()?);
+    let pipe_len = u16::from_le_bytes(take(b, p, 2)?.try_into()?) as usize;
+    let stages = decode_pipeline(take(b, p, pipe_len)?)?;
+    Ok((frame_size, raw_len, stages))
+}
+
+/// Leading bytes of a stored chunk that [`peek_header`] needs for every
+/// pipeline written today (the longest prefix, with `[xor, bg, zstd]`, is 74 bytes).
+pub const HEADER_PEEK_LEN: usize = 128;
+
+/// `(raw_len, stages)` from the first bytes of a stored chunk, without the
+/// frame table, so delta bases can be found with a small ranged read. Fails
+/// (as truncated) if the pipeline extends past the end of `b`.
+pub fn peek_header(b: &[u8]) -> Result<(u64, Vec<Stage>)> {
+    let (_, raw_len, stages) = parse_prefix(b, &mut 0)?;
+    Ok((raw_len, stages))
+}
+
+pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
+    let mut p = 0;
+    let (frame_size, raw_len, stages) = parse_prefix(b, &mut p)?;
     let count = u32::from_le_bytes(take(b, &mut p, 4)?.try_into()?) as usize;
     let mut frames = Vec::with_capacity(count);
     for _ in 0..count {
@@ -239,31 +322,69 @@ pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
 }
 
 impl ChunkHeader {
+    /// The base chunk of a delta chunk, if this is one.
+    pub fn delta_base(&self) -> Option<ObjectId> {
+        delta_base_of(&self.stages)
+    }
+
     fn frame_raw_len(&self, i: usize) -> usize {
         let fs = self.frame_size as u64;
         let start = i as u64 * fs;
         (self.raw_len - start).min(fs) as usize
     }
 
-    fn decode_frame(&self, b: &[u8], i: usize) -> Result<Vec<u8>> {
+    /// `base` is the base chunk's whole plaintext (empty for non-delta chunks).
+    fn decode_frame(&self, b: &[u8], i: usize, base: &[u8]) -> Result<Vec<u8>> {
         let (off, len) = self.frames[i];
         let start = self.data_offset + off as usize;
         let end = start + len as usize;
         if end > b.len() {
             bail!("frame {i} extends past end of chunk");
         }
-        unapply(&b[start..end], &self.stages, self.frame_raw_len(i))
+        let raw = self.frame_raw_len(i);
+        unapply(&b[start..end], &self.stages, raw, base_slice(base, i * self.frame_size as usize, raw))
+    }
+
+    fn decode_all(&self, b: &[u8], base: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.raw_len as usize);
+        for i in 0..self.frames.len() {
+            out.extend(self.decode_frame(b, i, base)?);
+        }
+        Ok(out)
+    }
+
+    fn refuse_delta(&self) -> Result<()> {
+        match self.delta_base() {
+            Some(base) => bail!("delta chunk (base {base}) must be decoded through the object store"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The base chunk named by a pipeline's leading `xor` stage, if any.
+pub fn delta_base_of(stages: &[Stage]) -> Option<ObjectId> {
+    match stages.first() {
+        Some(Stage::Xor(h)) => Some(ObjectId::new(Kind::Chunk, *h)),
+        _ => None,
     }
 }
 
 /// Decode a whole stored chunk to plaintext. Callers verify the hash.
+/// Delta chunks are refused: they need their base ([`decode_delta_chunk`]).
 pub fn decode_chunk(b: &[u8]) -> Result<Vec<u8>> {
     let h = parse_header(b)?;
-    let mut out = Vec::with_capacity(h.raw_len as usize);
-    for i in 0..h.frames.len() {
-        out.extend(h.decode_frame(b, i)?);
+    h.refuse_delta()?;
+    h.decode_all(b, &[])
+}
+
+/// Decode a delta chunk given its base chunk's plaintext, which the caller
+/// has already verified. Callers verify the result's hash too.
+pub fn decode_delta_chunk(b: &[u8], base: &[u8]) -> Result<Vec<u8>> {
+    let h = parse_header(b)?;
+    if h.delta_base().is_none() {
+        bail!("not a delta chunk");
     }
-    Ok(out)
+    h.decode_all(b, base)
 }
 
 /// Decode only the frames covering `[start, start+len)`.
@@ -271,6 +392,7 @@ pub fn decode_chunk(b: &[u8]) -> Result<Vec<u8>> {
 /// v1 does not yet verify partial reads; Bao outboards (§3.1) add that.
 pub fn decode_range(b: &[u8], start: u64, len: u64) -> Result<Vec<u8>> {
     let h = parse_header(b)?;
+    h.refuse_delta()?;
     let end = start.checked_add(len).filter(|&e| e <= h.raw_len).ok_or_else(|| anyhow!("range out of bounds"))?;
     if len == 0 {
         return Ok(vec![]);
@@ -280,7 +402,7 @@ pub fn decode_range(b: &[u8], start: u64, len: u64) -> Result<Vec<u8>> {
     let last = ((end - 1) / fs) as usize;
     let mut buf = Vec::new();
     for i in first..=last {
-        buf.extend(h.decode_frame(b, i)?);
+        buf.extend(h.decode_frame(b, i, &[])?);
     }
     let skip = (start - first as u64 * fs) as usize;
     Ok(buf[skip..skip + len as usize].to_vec())
@@ -302,6 +424,95 @@ mod tests {
                 assert_eq!(byte_ungroup(&byte_group(&d, n), n), d, "n={n} len={len}");
             }
         }
+    }
+
+    fn noise(seed: &str, n: usize) -> Vec<u8> {
+        let mut d = vec![0u8; n];
+        blake3::Hasher::new().update(seed.as_bytes()).finalize_xof().fill(&mut d);
+        d
+    }
+
+    /// `base` with every 97th byte flipped: a stand-in for a fine-tune.
+    fn perturbed(base: &[u8]) -> Vec<u8> {
+        base.iter().enumerate().map(|(i, b)| if i % 97 == 0 { b ^ 0x01 } else { *b }).collect()
+    }
+
+    #[test]
+    fn xor_is_its_own_inverse_and_zero_extends() {
+        let mut d = b"abcdef".to_vec();
+        xor_with(&mut d, b"\x01\x02");
+        assert_eq!(d, b"``cdef");
+        xor_with(&mut d, b"\x01\x02");
+        assert_eq!(d, b"abcdef");
+        assert_eq!(base_slice(b"0123", 2, 5), b"23");
+        assert_eq!(base_slice(b"0123", 9, 5), b"");
+    }
+
+    #[test]
+    fn delta_roundtrip_multi_frame() {
+        let base = noise("base", 1_000_000);
+        let target = perturbed(&base);
+        let bid = ObjectId::for_chunk(&base);
+        let stages = [Stage::ByteGroup(2), Stage::Zstd(3)];
+        let enc = encode_delta_chunk(&target, &bid, &base, &stages, Some(LARGE_FRAME_SIZE)).unwrap();
+        let h = parse_header(&enc).unwrap();
+        assert_eq!(h.delta_base(), Some(bid));
+        assert_eq!(h.stages[1..], stages);
+        assert_eq!(h.frames.len(), 4);
+        // Random data compresses only because it is close to its base.
+        assert!(enc.len() < target.len() / 5, "{}", enc.len());
+        assert_eq!(decode_delta_chunk(&enc, &base).unwrap(), target);
+        // A wrong base decodes to the wrong bytes; the store's hash check catches it.
+        assert_ne!(decode_delta_chunk(&enc, &target).unwrap(), target);
+        // Without the base, the pure decoders refuse.
+        assert!(decode_chunk(&enc).unwrap_err().to_string().contains("delta"));
+        assert!(decode_range(&enc, 0, 10).is_err());
+        assert!(decode_delta_chunk(&encode_chunk(&target, &stages, None).unwrap(), &base).is_err());
+    }
+
+    #[test]
+    fn delta_against_shorter_or_unrelated_base() {
+        let base = noise("short", 300_000);
+        let mut target = perturbed(&base);
+        target.extend(text(400_000));
+        let bid = ObjectId::for_chunk(&base);
+        let stages = [Stage::ByteGroup(2), Stage::Zstd(3)];
+        let enc = encode_delta_chunk(&target, &bid, &base, &stages, Some(LARGE_FRAME_SIZE)).unwrap();
+        assert_eq!(decode_delta_chunk(&enc, &base).unwrap(), target);
+        // An unrelated base makes the first frame incompressible: the whole
+        // pipeline (xor included) is dropped and the chunk is stored raw.
+        let other = noise("other", 50_000);
+        let enc = encode_delta_chunk(&other, &bid, &base, &stages, None).unwrap();
+        assert!(parse_header(&enc).unwrap().stages.is_empty());
+        assert_eq!(decode_chunk(&enc).unwrap(), other);
+    }
+
+    #[test]
+    fn xor_pipeline_encoding_and_validation() {
+        let h = [7u8; 32];
+        let stages = vec![Stage::Xor(h), Stage::ByteGroup(2), Stage::Zstd(3)];
+        let enc = encode_pipeline(&stages);
+        assert_eq!(22 + enc.len(), 74, "update HEADER_PEEK_LEN's comment");
+        assert_eq!(decode_pipeline(&enc).unwrap(), stages);
+        // xor anywhere but first, or with a short hash, is rejected.
+        assert!(decode_pipeline(&encode_pipeline(&[Stage::Zstd(3), Stage::Xor(h)])).is_err());
+        let short = to_cbor(&Value::Array(vec![Value::Array(vec![
+            Value::Text("xor".into()),
+            Value::Bytes(vec![1, 2, 3]),
+        ])]));
+        assert!(decode_pipeline(&short).is_err());
+    }
+
+    #[test]
+    fn peek_header_reads_pipeline_from_a_prefix() {
+        let base = noise("peek", 600_000);
+        let bid = ObjectId::for_chunk(&base);
+        let enc = encode_delta_chunk(&perturbed(&base), &bid, &base, &[Stage::ByteGroup(2), Stage::Zstd(3)], Some(LARGE_FRAME_SIZE))
+            .unwrap();
+        let (raw_len, stages) = peek_header(&enc[..HEADER_PEEK_LEN]).unwrap();
+        assert_eq!(raw_len, 600_000);
+        assert_eq!(delta_base_of(&stages), Some(bid));
+        assert!(peek_header(&enc[..40]).is_err());
     }
 
     #[test]

@@ -1,19 +1,20 @@
 //! Repository: snapshot a folder into the object store and read it back.
 
-use crate::chunker::{pipeline_for, profile_for};
+use crate::chunker::{pipeline_for, profile_for, tensor_chunks, tensor_origin, Profile, ORIGIN_PEEK_LEN};
+use crate::delta::{self, DeltaBase};
 use crate::id::{Kind, ObjectId};
 use crate::meta::{now, Meta, ScanEntry};
 use crate::objects::{
     Author, ChunkRef, Commit, EntryKind, Manifest, Tree, TreeEntry, MANIFEST_FANOUT,
 };
-use crate::store::ObjectStore;
+use crate::store::{ObjectStore, PutChunk};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +44,8 @@ pub struct SnapshotStats {
     pub bytes_hashed: u64,
     pub chunks_new: u64,
     pub chunks_reused: u64,
+    /// New chunks stored as deltas against a base chunk (§5.4).
+    pub chunks_delta: u64,
     pub stored_bytes_new: u64,
     pub elapsed: Duration,
 }
@@ -115,6 +118,7 @@ struct FileDone {
     bytes_hashed: u64,
     chunks_new: u64,
     chunks_reused: u64,
+    chunks_delta: u64,
     stored_new: u64,
 }
 
@@ -145,26 +149,63 @@ pub(crate) fn write_manifest(store: &ObjectStore, size: u64, profile: &str, refs
     put(Manifest { size, profile: profile.into(), chunks: vec![], children: level })
 }
 
-fn chunk_file(store: &ObjectStore, rel: &Path, file: fs::File, size: u64) -> Result<(ObjectId, u64, u64, u64)> {
+#[derive(Default)]
+struct Chunked {
+    refs: Vec<ChunkRef>,
+    total: u64,
+    new: u64,
+    reused: u64,
+    stored: u64,
+    delta: u64,
+}
+
+impl Chunked {
+    fn add(&mut self, put: PutChunk, len: u64, delta: bool) {
+        if put.new {
+            self.new += 1;
+            self.stored += put.stored_len;
+        } else {
+            self.reused += 1;
+        }
+        self.delta += delta as u64;
+        self.refs.push(ChunkRef { hash: *put.id.hash(), len });
+        self.total += len;
+    }
+}
+
+/// Chunk and store a file. Tensor-profile files are cut at fixed offsets
+/// from their data origin and stored as deltas against `base` where it pays.
+fn chunk_file(store: &ObjectStore, rel: &Path, mut file: fs::File, size: u64, base: Option<&DeltaBase>) -> Result<(ObjectId, Chunked)> {
     let profile = profile_for(rel, size);
     let stages = pipeline_for(rel);
-    let (min, avg, max) = profile.sizes();
-    let reader = BufReader::with_capacity(1 << 20, file);
-    let (mut refs, mut total, mut new, mut reused, mut stored) = (Vec::new(), 0u64, 0u64, 0u64, 0u64);
-    for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
-        let c = c.map_err(|e| anyhow!("reading: {e}"))?;
-        let put = store.put_chunk(&c.data, &stages, profile.frame_size())?;
-        if put.new {
-            new += 1;
-            stored += put.stored_len;
-        } else {
-            reused += 1;
+    let mut out = Chunked::default();
+    if profile == Profile::Tensor {
+        let mut head = [0u8; ORIGIN_PEEK_LEN];
+        let n = file.read_at(&mut head, 0)?;
+        let origin = tensor_origin(rel, &head[..n], size);
+        let mut buf = Vec::new();
+        // `size` is from before reading; if the file shrinks meanwhile,
+        // read_exact fails and the file is skipped (previous version kept).
+        for (off, len) in tensor_chunks(origin, size) {
+            buf.resize(len as usize, 0);
+            file.read_exact(&mut buf)?;
+            let base_chunk = base.and_then(|b| b.chunk_at(off as i64 - origin as i64));
+            let (put, delta) = match base_chunk {
+                Some(b) => store.put_chunk_delta(&buf, &stages, profile.frame_size(), b)?,
+                None => (store.put_chunk(&buf, &stages, profile.frame_size())?, false),
+            };
+            out.add(put, len, delta);
         }
-        refs.push(ChunkRef { hash: *put.id.hash(), len: c.length as u64 });
-        total += c.length as u64;
+    } else {
+        let (min, avg, max) = profile.sizes();
+        let reader = BufReader::with_capacity(1 << 20, file);
+        for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
+            let c = c.map_err(|e| anyhow!("reading: {e}"))?;
+            out.add(store.put_chunk(&c.data, &stages, profile.frame_size())?, c.length as u64, false);
+        }
     }
-    let id = write_manifest(store, total, profile.name(), refs)?;
-    Ok((id, new, reused, stored))
+    let id = write_manifest(store, out.total, profile.name(), std::mem::take(&mut out.refs))?;
+    Ok((id, out))
 }
 
 fn file_entry(rel: &Path, md: &fs::Metadata, manifest: ObjectId) -> TreeEntry {
@@ -182,6 +223,12 @@ fn scan_entry(md: &fs::Metadata, manifest: [u8; 32]) -> ScanEntry {
     ScanEntry { ino: md.ino(), size: md.len(), mtime_ns: mtime_ns(md), ctime_ns: ctime_ns(md), mode: mode_bits(md), manifest }
 }
 
+/// The manifest the scan cache holds for `rel`, if its stat still matches.
+fn cached_manifest(cache: &HashMap<Vec<u8>, ScanEntry>, rel: &Path, md: &fs::Metadata) -> Option<ObjectId> {
+    let c = cache.get(rel.as_os_str().as_bytes())?;
+    (*c == scan_entry(md, c.manifest)).then(|| ObjectId::new(Kind::Manifest, c.manifest))
+}
+
 fn process_file(
     store: &ObjectStore,
     root: &Path,
@@ -189,30 +236,27 @@ fn process_file(
     md: &fs::Metadata,
     cache: &HashMap<Vec<u8>, ScanEntry>,
     scan_start_ns: i64,
+    base: Option<&DeltaBase>,
 ) -> Result<FileDone> {
-    let key = rel.as_os_str().as_bytes();
-    if let Some(c) = cache.get(key) {
-        let fresh = scan_entry(md, c.manifest);
-        if *c == fresh {
-            let mid = ObjectId::new(Kind::Manifest, c.manifest);
-            if store.has(&mid)? {
-                return Ok(FileDone {
-                    entry: file_entry(rel, md, mid),
-                    cache: None,
-                    hashed: false,
-                    bytes_hashed: 0,
-                    chunks_new: 0,
-                    chunks_reused: 0,
-                    stored_new: 0,
-                });
-            }
+    if let Some(mid) = cached_manifest(cache, rel, md) {
+        if store.has(&mid)? {
+            return Ok(FileDone {
+                entry: file_entry(rel, md, mid),
+                cache: None,
+                hashed: false,
+                bytes_hashed: 0,
+                chunks_new: 0,
+                chunks_reused: 0,
+                chunks_delta: 0,
+                stored_new: 0,
+            });
         }
     }
     let abs = root.join(rel);
     for _attempt in 0..2 {
         let f = fs::File::open(&abs)?;
         let before = f.metadata()?;
-        let (mid, new, reused, stored) = chunk_file(store, rel, f, before.len())?;
+        let (mid, c) = chunk_file(store, rel, f, before.len(), base)?;
         let after = fs::symlink_metadata(&abs)?;
         if same_stat(&before, &after) {
             let cacheable = mtime_ns(&after) < scan_start_ns - RACY_WINDOW_NS;
@@ -221,9 +265,10 @@ fn process_file(
                 cache: cacheable.then(|| scan_entry(&after, *mid.hash())),
                 hashed: true,
                 bytes_hashed: after.len(),
-                chunks_new: new,
-                chunks_reused: reused,
-                stored_new: stored,
+                chunks_new: c.new,
+                chunks_reused: c.reused,
+                chunks_delta: c.delta,
+                stored_new: c.stored,
             });
         }
     }
@@ -482,12 +527,35 @@ impl Repo {
             bail!("cannot read the repository root {}", root.display());
         }
 
-        // 2. Hash files in parallel, reusing the scan cache.
-        let store = &self.store;
-        let results: Vec<(PathBuf, Result<FileDone>)> = files
-            .par_iter()
-            .map(|(rel, md)| (rel.clone(), process_file(store, &root, rel, md, &cache, scan_start)))
+        // 2. Hash files in parallel, reusing the scan cache. Tensor files whose
+        //    delta base is another file of this snapshot go in a second pass,
+        //    once that file is stored (§5.4).
+        let to_hash: Vec<(PathBuf, u64)> = files
+            .iter()
+            .filter(|(rel, md)| profile_for(rel, md.len()) == Profile::Tensor && cached_manifest(&cache, rel, md).is_none())
+            .map(|(rel, md)| (rel.clone(), md.len()))
             .collect();
+        let plan = if to_hash.is_empty() { delta::Plan::default() } else { delta::plan(self, prev_tree, &to_hash)? };
+        let store = &self.store;
+        let hash = |rel: &PathBuf, md: &fs::Metadata, base: Option<&DeltaBase>| {
+            (rel.clone(), process_file(store, &root, rel, md, &cache, scan_start, base))
+        };
+        let (second, first): (Vec<_>, Vec<_>) = files.iter().partition(|(rel, _)| plan.deferred.contains_key(rel));
+        let mut results: Vec<(PathBuf, Result<FileDone>)> =
+            first.par_iter().map(|(rel, md)| hash(rel, md, plan.bases.get(rel))).collect();
+        if !second.is_empty() {
+            let mut bases: HashMap<&PathBuf, DeltaBase> = HashMap::new();
+            for (rel, res) in &results {
+                if let Ok(done) = res {
+                    for (file, _) in plan.deferred.iter().filter(|(_, b)| *b == rel) {
+                        if let Some(b) = DeltaBase::load(self, rel, &done.entry.object_id().expect("file entry"))? {
+                            bases.insert(file, b);
+                        }
+                    }
+                }
+            }
+            results.par_extend(second.par_iter().map(|(rel, md)| hash(rel, md, bases.get(rel))));
+        }
 
         // 3. Assemble trees bottom-up.
         let mut stats = SnapshotStats::default();
@@ -510,6 +578,7 @@ impl Repo {
                     }
                     stats.chunks_new += done.chunks_new;
                     stats.chunks_reused += done.chunks_reused;
+                    stats.chunks_delta += done.chunks_delta;
                     stats.stored_bytes_new += done.stored_new;
                     if let Some(c) = done.cache {
                         upserts.push((rel.as_os_str().as_bytes().to_vec(), c));
