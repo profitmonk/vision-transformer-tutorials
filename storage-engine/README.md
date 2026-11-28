@@ -35,7 +35,17 @@ ledger gc --keep-days 30 --dry-run  # show what would go
 ledger end 3                        # close a session left running (e.g. if ledger was killed)
 ```
 
-Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`, `attach`, `key`. Run `ledger --help` for the full list.
+Search what's in the folder, now or in any retained snapshot, by keywords or by meaning:
+
+```sh
+ledger index                                   # incremental; first run downloads a 130 MB model
+ledger search "remove old receipts"            # hybrid: keywords + meaning
+ledger search kmalloc_array --keyword-only --path drivers/ -n 20
+ledger search "lighthouse meeting" --as-of HEAD~3   # as the folder was then
+ledger search "config parsing" --session 4 --type rs  # only files session 4 changed
+```
+
+Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`, `attach`, `key`, `index`, `search`. Run `ledger --help` for the full list.
 
 Encrypted repository (contents, names and structure are encrypted at rest):
 
@@ -110,6 +120,13 @@ Ledger is designed to sit next to your sync service without interfering with it.
   - delete unreferenced loose objects and empty packs;
   - compact packs that are less than half live (the new pack is written and synced before the old one is deleted);
   - `--dry-run` shows what would be removed.
+- **Search (`ledger index`, `ledger search`; crate `ledger-index`):**
+  - the index is derived data in `.ledger/index.db`, keyed by content (manifest) hash, so identical content in a thousand snapshots is indexed once; delete the file and `ledger index` rebuilds it;
+  - indexing is incremental, reads content only from the object store (never the working folder, so it can't hydrate cloud placeholders), and runs without the repository lock, so it never delays a snapshot. `--index` on `snapshot`/`run` starts it as a separate background process;
+  - text files (UTF-8, UTF-16, mostly-UTF-8) are split into ~1.5 KB passages with line numbers; binaries, media and files over 4 MiB are skipped. PDF/OCR/audio extractors would plug in behind the `Extractor` trait;
+  - keyword search: SQLite FTS5 (contentless, Porter stemming, BM25). Semantic search: [Model2Vec](https://github.com/MinishLab/model2vec) `potion-retrieval-32M` static embeddings (MIT, 512 dims), run in pure Rust with no Python or ONNX, pinned by SHA-256 and cached outside the repository (`$LEDGER_MODEL_DIR`, default `~/.cache/ledger/models`). Vectors are stored as sign bits (Hamming prefilter) plus int8 (re-rank). Hybrid ranking fuses both by reciprocal rank;
+  - results are paths in the chosen snapshot (default HEAD; `--as-of` any retained one), with filters for path prefix or glob, file type and session. `ledger gc` drops index entries for pruned content;
+  - encrypted repositories are refused until the index itself can be encrypted.
 - **Checkpoints during a session:** triggered by file-change events (inotify on Linux, FSEvents on macOS via `notify`), falling back to polling every 30 s. The lock is released while the agent runs, so other `ledger` commands still work.
 
 ## Benchmarks (this cloud VM: 4 cores, Linux, release build)
@@ -192,7 +209,7 @@ Each encrypted command also runs Argon2id once to unlock (about 0.1 s). The cost
 - **Not implemented yet:**
   - the macOS keychain key backend (passphrase and recovery key only), and encrypting refs and events for sync (`RepoKeys::seal_blob` exists; `meta.db` stays local plaintext);
   - remote backends and sync;
-  - the search index;
+  - an encrypted search index (search refuses on encrypted repositories), and PDF/OCR/audio text extraction;
   - prolly-tree splitting for huge directories;
   - three-way merge for undo when files changed after a session;
   - "daily snapshot" thinning in retention (today it's a single age cutoff);
@@ -235,11 +252,12 @@ specs/formats.md       byte-level format spec with test vectors (frozen v1)
 crates/ledger-core     engine library: id, objects, frame, chunker, delta, store, outboard, meta,
                        repo, diff, restore, session, verify, gc, crypto, keys, platform
                        (sync engines, placeholders, filename rules), location (external stores, registry)
+crates/ledger-index    search: extraction, chunking, FTS5, static embeddings, hybrid ranking
 crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 163 tests (a few minutes on a busy 4-core VM; the encryption suite is the slowest, since it re-reads objects after every tampered byte): unit, end-to-end, delta compression, range reads, encryption, platform safety, pinned format vectors, plus adversarial suites:
+Tests: `cargo test` runs 188 tests (a few minutes on a busy 4-core VM; the encryption suite is the slowest, since it re-reads objects after every tampered byte): unit, end-to-end, delta compression, range reads, encryption, platform safety, pinned format vectors, plus adversarial suites:
 
 - `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
 - `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;

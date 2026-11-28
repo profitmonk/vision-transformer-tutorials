@@ -17,6 +17,7 @@ libc.workspace = true
 signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 ledger-core = { path = "../ledger-core" }
 rpassword.workspace = true
+ledger-index = { path = "../ledger-index" }
 
 [dev-dependencies]
 tempfile.workspace = true

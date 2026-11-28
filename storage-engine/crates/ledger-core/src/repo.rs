@@ -24,6 +24,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LEDGER_DIR: &str = ".ledger";
 
+thread_local! {
+    /// Set only for the duration of [`Repo::open_read_only`].
+    static OPEN_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Per-folder exclusion rules, in `.gitignore` syntax (root file only).
 pub const IGNORE_FILE: &str = ".ledgerignore";
 
@@ -714,7 +719,7 @@ impl Repo {
             None
         };
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
-        match lock.try_lock() {
+        match if OPEN_READ_ONLY.with(|u| u.get()) { Ok(()) } else { lock.try_lock() } {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
                 eprintln!("ledger: waiting for another ledger process to finish…");
@@ -748,7 +753,7 @@ impl Repo {
 
     /// [`Repo::open`] with an explicit way to unlock an encrypted repository
     /// (ignored for unencrypted ones).
-    pub fn open_unlocked(start: &Path, unlock: &Unlock) -> Result<Repo> {
+    pub fn open_with_unlock(start: &Path, unlock: &Unlock) -> Result<Repo> {
         Self::open_in(start, platform::data_dir().as_deref(), unlock)
     }
 
@@ -802,6 +807,21 @@ impl Repo {
             }
         }
         bail!("not inside a ledger repository (run `ledger init` in the folder to protect)")
+    }
+
+    /// [`Repo::open`] *without* taking the repository lock, for background
+    /// readers such as the search indexer, which must never delay a
+    /// snapshot (SRCH-2).
+    ///
+    /// The handle MUST only be used to read objects, trees, refs and
+    /// settings. Stored objects are immutable, so a concurrent snapshot can't
+    /// change what is read; a concurrent `gc` can delete an object mid-read,
+    /// which surfaces as an ordinary read error the caller must tolerate.
+    pub fn open_read_only(start: &Path) -> Result<Repo> {
+        OPEN_READ_ONLY.with(|u| u.set(true));
+        let r = Self::open(start);
+        OPEN_READ_ONLY.with(|u| u.set(false));
+        r
     }
 
     pub fn root(&self) -> &Path {

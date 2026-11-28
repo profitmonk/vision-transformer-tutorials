@@ -198,16 +198,16 @@ All planned; the design is in `ARCHITECTURE.md` §11.
 
 ## 14. Search (SRCH)
 
-All planned; the design is in `ARCHITECTURE.md` §10.
+Implemented in `crates/ledger-index` (`ledger index`, `ledger search`); the design is in `ARCHITECTURE.md` §10. Tests are in `crates/ledger-index/tests/search.rs`.
 
-| ID | Requirement | Status |
-|---|---|---|
-| SRCH-1 | The index MUST be derived data keyed by content hash. It MUST be deletable and rebuildable, and restore and verify MUST NOT depend on it. | ⏳ |
-| SRCH-2 | Indexing MUST NOT run on the snapshot's critical path, and MUST NOT delay or fail a snapshot. | ⏳ |
-| SRCH-3 | Results MUST refer only to retained commits. GC MUST remove index entries for content that is no longer live. | ⏳ |
-| SRCH-4 | Search scoped to a commit ("as of C") MUST return only files present in C. | ⏳ |
-| SRCH-5 | Ignored paths MUST NOT be indexed. Encrypted repositories MUST store the index encrypted, and MUST NOT send it to a remote in plaintext. | ⏳ |
-| SRCH-6 | Indexing MUST NOT hydrate cloud placeholder files (PLAT-2). Use the snapshot's predicate, `platform::is_dataless` on lstat metadata (or `Repo::platform.placeholder_probe`), before opening any file. | ⏳ |
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| SRCH-1 | The index MUST be derived data keyed by content hash. It MUST be deletable and rebuildable, and restore and verify MUST NOT depend on it. | T `incremental_index_reads_only_new_content` (delete `index.db`, rebuild), `same_content_in_many_snapshots_and_paths_is_indexed_once`; A: `ledger-core` has no dependency on `ledger-index` | ✅ |
+| SRCH-2 | Indexing MUST NOT run on the snapshot's critical path, and MUST NOT delay or fail a snapshot. | T `indexing_runs_while_another_process_holds_the_lock`; A: indexing is a separate command (`--index` on `snapshot`/`run` spawns it as a separate process after the commit) and opens the repository without its lock (`Repo::open_unlocked`) | ✅ |
+| SRCH-3 | Results MUST refer only to retained commits. GC MUST remove index entries for content that is no longer live. | T `gc_prune_removes_dead_content_and_pruned_commits_are_refused`; `ledger gc` prunes the index after every non-dry run | ✅ |
+| SRCH-4 | Search scoped to a commit ("as of C") MUST return only files present in C. | T `time_travel_finds_deleted_file_only_as_of_earlier_commit` (keyword and semantic); R (Linux v6.11 → v6.12, `ARCHITECTURE.md` §10) | ✅ |
+| SRCH-5 | Ignored paths MUST NOT be indexed. Encrypted repositories MUST store the index encrypted, and MUST NOT send it to a remote in plaintext. | T `ignored_paths_are_never_indexed_or_returned`, `encrypted_repository_is_refused`. Ignored paths: done (also hides files snapshotted before a rule was added). Encryption: indexing and search *refuse* on an encrypted repository; an encrypted index is not implemented, and sync must exclude `index.db` | 🟡 |
+| SRCH-6 | Indexing MUST NOT hydrate cloud placeholder files (PLAT-2). | T `indexing_reads_the_store_not_the_working_folder`; A: `ledger_index::content` reads only by manifest id from the object store, never a working-folder path, so the placeholder predicate (`platform::is_dataless`) is never needed; any future extractor that touches the folder MUST check it first | ✅ |
 
 ---
 
@@ -258,7 +258,7 @@ Every model states the requirement IDs it checks. A model counterexample is a bu
 | PLAT | 11 | 4 | 4 | 3 |
 | ENC | 7 | 5 | 2 | 0 |
 | SYNC | 8 | 0 | 0 | 8 |
-| SRCH | 6 | 0 | 0 | 6 |
-| **Total** | **81** | **44** | **20** | **17** |
+| SRCH | 6 | 5 | 1 | 0 |
+| **Total** | **81** | **49** | **21** | **11** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.

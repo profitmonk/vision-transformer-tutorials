@@ -96,7 +96,7 @@ fn encrypted_repository_roundtrip_and_reopen() {
     drop(repo);
 
     // Reopen with the passphrase, then with the recovery key; restore.
-    let mut repo = Repo::open_unlocked(root, &Unlock::passphrase(PASS)).unwrap();
+    let mut repo = Repo::open_with_unlock(root, &Unlock::passphrase(PASS)).unwrap();
     fs::remove_dir_all(root.join("docs")).unwrap();
     restore(&mut repo, &RestoreOptions { target: c1, paths: vec![], message: None, session: None }).unwrap();
     assert_eq!(fs::read(root.join("docs/deep/notes.txt")).unwrap(), text("notes", 50_000));
@@ -112,25 +112,25 @@ fn wrong_secrets_fail_cleanly_and_recovery_key_works() {
     let c = snap(&mut repo, "one");
     drop(repo);
 
-    let err = format!("{:#}", Repo::open_unlocked(dir.path(), &Unlock::passphrase("hunter2")).err().unwrap());
+    let err = format!("{:#}", Repo::open_with_unlock(dir.path(), &Unlock::passphrase("hunter2")).err().unwrap());
     assert!(err.contains("wrong passphrase"), "{err}");
     let other = Repo::init_encrypted(tempfile::tempdir().unwrap().path(), PASS, KdfParams::insecure_for_tests()).unwrap().1;
-    let err = format!("{:#}", Repo::open_unlocked(dir.path(), &Unlock::recovery_key(&other.display())).err().unwrap());
+    let err = format!("{:#}", Repo::open_with_unlock(dir.path(), &Unlock::recovery_key(&other.display())).err().unwrap());
     assert!(err.contains("wrong recovery key"), "{err}");
-    let err = format!("{:#}", Repo::open_unlocked(dir.path(), &Unlock::recovery_key("nonsense")).err().unwrap());
+    let err = format!("{:#}", Repo::open_with_unlock(dir.path(), &Unlock::recovery_key("nonsense")).err().unwrap());
     assert!(err.contains("malformed recovery key"), "{err}");
 
     // The recovery key unlocks, and can set a new passphrase.
     let unlock = Unlock::recovery_key(&recovery.display());
-    let repo = Repo::open_unlocked(dir.path(), &unlock).unwrap();
+    let repo = Repo::open_with_unlock(dir.path(), &unlock).unwrap();
     assert_eq!(content(&repo, &c, "a.txt"), b"alpha");
     repo.change_passphrase(&unlock, "new passphrase", KdfParams::insecure_for_tests()).unwrap();
     drop(repo);
-    assert!(Repo::open_unlocked(dir.path(), &Unlock::passphrase(PASS)).is_err(), "old passphrase must stop working");
-    let repo = Repo::open_unlocked(dir.path(), &Unlock::passphrase("new passphrase")).unwrap();
+    assert!(Repo::open_with_unlock(dir.path(), &Unlock::passphrase(PASS)).is_err(), "old passphrase must stop working");
+    let repo = Repo::open_with_unlock(dir.path(), &Unlock::passphrase("new passphrase")).unwrap();
     assert_eq!(content(&repo, &c, "a.txt"), b"alpha");
     drop(repo);
-    assert!(Repo::open_unlocked(dir.path(), &unlock).is_ok(), "the recovery key still works");
+    assert!(Repo::open_with_unlock(dir.path(), &unlock).is_ok(), "the recovery key still works");
 
     // A store opened without keys refuses encrypted objects instead of misreading them.
     let plain = ObjectStore::local(&dir.path().join(".ledger/objects")).unwrap();
@@ -146,7 +146,7 @@ fn plain_format_with_a_key_file_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     drop(init(dir.path()));
     fs::write(dir.path().join(".ledger/FORMAT"), "1\n").unwrap();
-    let err = format!("{:#}", Repo::open_unlocked(dir.path(), &Unlock::passphrase(PASS)).err().unwrap());
+    let err = format!("{:#}", Repo::open_with_unlock(dir.path(), &Unlock::passphrase(PASS)).err().unwrap());
     assert!(err.contains("key file"), "{err}");
 }
 
@@ -427,7 +427,7 @@ fn delta_chunks_compose_with_encryption() {
     assert_eq!(verify::verify(&repo).unwrap().unreachable, 0);
     drop(repo);
     fs::write(dir.path().join("model.bin"), b"wrecked").unwrap();
-    let mut repo = Repo::open_unlocked(dir.path(), &Unlock::passphrase(PASS)).unwrap();
+    let mut repo = Repo::open_with_unlock(dir.path(), &Unlock::passphrase(PASS)).unwrap();
     restore(&mut repo, &RestoreOptions { target: c2, paths: vec![], message: None, session: None }).unwrap();
     assert_eq!(fs::read(dir.path().join("model.bin")).unwrap(), tuned);
 }
@@ -458,7 +458,7 @@ fn gc_and_verify_on_an_encrypted_repository() {
     let mut b = fs::read(&pack).unwrap();
     b[20] ^= 1;
     fs::write(&pack, &b).unwrap();
-    let repo = Repo::open_unlocked(root, &Unlock::passphrase(PASS)).unwrap();
+    let repo = Repo::open_with_unlock(root, &Unlock::passphrase(PASS)).unwrap();
     assert!(verify::verify(&repo).is_err());
     let _ = c2;
 }

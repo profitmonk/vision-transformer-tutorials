@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ledger-core", "crates/ledger-cli"]
+members = ["crates/ledger-core", "crates/ledger-index", "crates/ledger-cli"]
 
 [workspace.package]
 version = "0.1.0"
