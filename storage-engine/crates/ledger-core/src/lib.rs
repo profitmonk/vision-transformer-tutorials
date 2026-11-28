@@ -3,6 +3,7 @@
 //! See `ARCHITECTURE.md` and `specs/formats.md` in the repository root.
 
 pub mod chunker;
+pub mod cloudsync;
 pub mod delta;
 pub mod diff;
 pub mod frame;
@@ -11,10 +12,13 @@ pub mod id;
 pub mod meta;
 pub mod objects;
 pub mod outboard;
+pub mod remote;
 pub mod repo;
 pub mod restore;
 pub mod session;
 pub mod store;
+pub mod sync;
+pub mod transfer;
 pub mod verify;
 
 pub use id::{Kind, ObjectId};

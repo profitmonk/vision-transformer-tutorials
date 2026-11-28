@@ -149,6 +149,14 @@ impl Meta {
         .collect()
     }
 
+    /// Delete a ref if it is still at `expected` (CAS). Returns false if it moved.
+    pub fn delete_ref(&mut self, name: &str, expected: ObjectId) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM refs WHERE name = ?1 AND commit_id = ?2", params![name, expected.to_string()])?;
+        Ok(n == 1)
+    }
+
     // ----- settings -----
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -161,6 +169,18 @@ impl Meta {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    /// Settings whose key starts with `prefix`, sorted by key.
+    pub fn settings_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, ?2) = ?1 ORDER BY key")?;
+        let rows = st.query_map(params![prefix, prefix.len() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn delete_setting(&mut self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
         Ok(())
     }
 

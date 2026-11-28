@@ -5,7 +5,7 @@ use ledger_core::objects::{Author, EntryKind};
 use ledger_core::repo::{Repo, SnapshotOptions};
 use ledger_core::restore::{restore, RestoreOptions};
 use ledger_core::gc::{gc, GcOptions};
-use ledger_core::{session, verify};
+use ledger_core::{session, sync, verify};
 use notify::{RecursiveMode, Watcher};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::exfiltrator::WithOrigin;
@@ -132,6 +132,92 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 20)]
         limit: usize,
     },
+    /// Manage remotes (file:///dir or s3://bucket/prefix).
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+    /// Upload local main to a remote, then move the remote's main (never forced).
+    Push {
+        #[arg(default_value = "origin")]
+        remote: String,
+        #[command(flatten)]
+        sync: SyncArgs,
+    },
+    /// Download a remote's main into remotes/<remote>/main. Never touches the folder or main.
+    Fetch {
+        #[arg(default_value = "origin")]
+        remote: String,
+        #[command(flatten)]
+        sync: SyncArgs,
+    },
+    /// Fetch, then report how local main relates to the remote (never touches the folder).
+    Pull {
+        #[arg(default_value = "origin")]
+        remote: String,
+        #[command(flatten)]
+        sync: SyncArgs,
+    },
+    /// Move main (and the folder) to remotes/<remote>/main when main is its ancestor.
+    FastForward {
+        #[arg(default_value = "origin")]
+        remote: String,
+    },
+    /// Transfer state.
+    Sync {
+        #[command(subcommand)]
+        cmd: SyncCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// Add a remote. S3 endpoint, region and credentials come from AWS_* / LEDGER_S3_* variables.
+    Add {
+        name: String,
+        url: String,
+        /// Allow syncing a folder (or remote directory) managed by iCloud, Dropbox, OneDrive or Google Drive.
+        #[arg(long)]
+        allow_cloud_folder: bool,
+    },
+    /// List remotes.
+    List,
+    /// Remove a remote and its remote-tracking ref.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Per-object state of the running (or last) push or fetch.
+    Status {
+        /// Show every unfinished object, not just the first 50.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct SyncArgs {
+    /// Transfers in flight.
+    #[arg(long, default_value_t = 16)]
+    jobs: usize,
+    /// Allow syncing a folder managed by another sync engine (PLAT-4).
+    #[arg(long)]
+    allow_cloud_folder: bool,
+    /// No progress lines on stderr.
+    #[arg(long, short)]
+    quiet: bool,
+}
+
+impl SyncArgs {
+    fn options(&self) -> sync::SyncOptions {
+        sync::SyncOptions {
+            jobs: self.jobs.max(1),
+            allow_cloud_folder: self.allow_cloud_folder,
+            progress: !self.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            ..Default::default()
+        }
+    }
 }
 
 fn human(n: u64) -> String {
@@ -267,9 +353,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
     if let Cmd::Run { name, no_checkpoints, quiet_secs, command } = cli.cmd {
         return run_session(&dir, name, command, !no_checkpoints, quiet_secs);
     }
+    // Reads the status file without the repository lock, which a running
+    // push or fetch holds.
+    if let Cmd::Sync { cmd: SyncCmd::Status { all } } = &cli.cmd {
+        let s = sync::read_status(&dir)?;
+        let lines: Vec<&str> = s.lines().collect();
+        let limit = if *all { usize::MAX } else { 54 };
+        for l in lines.iter().take(limit) {
+            println!("{l}");
+        }
+        if lines.len() > limit {
+            println!("… {} more objects (use --all)", lines.len() - limit);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut repo = Repo::open(&dir)?;
     match cli.cmd {
-        Cmd::Init { .. } | Cmd::Run { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Run { .. } | Cmd::Sync { .. } => unreachable!(),
         Cmd::Snapshot { message, allow_empty } => {
             let mut o = SnapshotOptions::new(message, Author::human(user_name()));
             o.allow_empty = allow_empty;
@@ -456,6 +556,59 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 human(r.bytes_freed), r.loose_deleted, r.outboards_deleted, r.packs_deleted, r.packs_compacted, r.objects_moved, r.live_objects
             );
         }
+        Cmd::Remote { cmd } => match cmd {
+            RemoteCmd::Add { name, url, allow_cloud_folder } => {
+                let u = sync::add_remote(&mut repo, &name, &url, allow_cloud_folder)?;
+                println!("Added remote {name} → {u}. `ledger push {name}` uploads main; `ledger fetch {name}` downloads.");
+            }
+            RemoteCmd::List => {
+                for (n, u) in sync::remotes(&repo)? {
+                    let t = repo.meta.get_ref(&sync::tracking_ref(&n))?.map(|c| c.short()).unwrap_or_else(|| "-".into());
+                    println!("{n}\t{u}\t(remotes/{n}/main: {t})");
+                }
+            }
+            RemoteCmd::Remove { name } => {
+                sync::remove_remote(&mut repo, &name)?;
+                println!("Removed remote {name}.");
+            }
+        },
+        Cmd::Push { remote, sync: a } => {
+            let r = sync::open_remote(&repo, &remote)?;
+            let rep = sync::push(&mut repo, &remote, &r, &a.options())?;
+            if rep.up_to_date {
+                println!("{remote} is already at {}.", rep.pushed.short());
+            } else {
+                println!(
+                    "Pushed {} to {remote} ({} → {}): {} commit(s), {} object(s) sent in {} pack(s)/loose, {} already there, {} in {:.1}s ({:.1} MB/s).",
+                    rep.pushed.short(),
+                    rep.remote_before.map(|c| c.short()).unwrap_or_else(|| "empty".into()),
+                    rep.pushed.short(),
+                    rep.commits,
+                    rep.objects_sent,
+                    rep.packs_sent,
+                    rep.objects_present,
+                    human(rep.bytes_sent),
+                    rep.elapsed.as_secs_f64(),
+                    rep.bytes_sent as f64 / 1e6 / rep.elapsed.as_secs_f64().max(1e-3)
+                );
+            }
+        }
+        Cmd::Fetch { remote, sync: a } => fetch_cmd(&mut repo, &remote, &a, false)?,
+        Cmd::Pull { remote, sync: a } => fetch_cmd(&mut repo, &remote, &a, true)?,
+        Cmd::FastForward { remote } => {
+            let ff = sync::fast_forward(&mut repo, &remote)?;
+            if ff.applied == 0 && ff.from == Some(ff.to) {
+                println!("main is already at {}.", ff.to.short());
+            } else {
+                println!(
+                    "Fast-forwarded main {} → {}: {} change(s) applied to the folder. {}",
+                    ff.from.map(|c| c.short()).unwrap_or_else(|| "(none)".into()),
+                    ff.to.short(),
+                    ff.applied,
+                    if ff.verified { "Verified." } else { "WARNING: the folder differs from the snapshot; run `ledger status`." }
+                );
+            }
+        }
         Cmd::Events { limit } => {
             let n = repo.meta.verify_events()?;
             let ev = repo.meta.events()?;
@@ -466,6 +619,41 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn fetch_cmd(repo: &mut Repo, remote: &str, a: &SyncArgs, pull: bool) -> Result<()> {
+    let r = sync::open_remote(repo, remote)?;
+    let rep = sync::fetch(repo, remote, &r, &a.options())?;
+    let t = sync::tracking_ref(remote);
+    match rep.tip {
+        None => println!("{remote} has nothing pushed yet."),
+        Some(tip) if rep.up_to_date => println!("{t} is up to date at {}.", tip.short()),
+        Some(tip) => println!(
+            "Fetched {t}: {} → {} ({} commit(s), {} object(s), {} in {:.1}s, {:.1} MB/s; {} already here). The folder was not touched.",
+            rep.previous.map(|c| c.short()).unwrap_or_else(|| "(none)".into()),
+            tip.short(),
+            rep.commits,
+            rep.objects_received,
+            human(rep.bytes_received),
+            rep.elapsed.as_secs_f64(),
+            rep.bytes_received as f64 / 1e6 / rep.elapsed.as_secs_f64().max(1e-3),
+            rep.objects_present
+        ),
+    }
+    if pull {
+        let head = repo.head()?;
+        match sync::relation(repo, head, rep.tip)? {
+            sync::Relation::Same => println!("main matches {t}."),
+            sync::Relation::Ahead => println!("main is ahead of {t}: `ledger push {remote}` uploads it."),
+            sync::Relation::Behind => println!(
+                "main is behind {t}: `ledger fast-forward {remote}` moves main and the folder to it (`ledger diff main {t}` shows what changes)."
+            ),
+            sync::Relation::Diverged => println!(
+                "main and {t} have diverged (merging is not supported). `ledger restore {t}` takes its files as a new snapshot; your history is kept."
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Run a command as a session, checkpointing while it works (§8.1).
