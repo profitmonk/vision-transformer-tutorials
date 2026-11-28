@@ -93,7 +93,7 @@ Mutable state, kept only in the metadata store:
   - **Chunks:** `id = BLAKE3(plaintext)`, with no type byte. Bao outboards verify ranges against the *standard* BLAKE3 root, so a domain prefix would break range verification. (Found while building the prototype; fixed in v0.3.)
   - **Structured objects:** `id = BLAKE3(type_byte ‖ encoding)`.
   - Chunks and objects can't be confused, because the type is carried in the ID prefix and storage key.
-- **Encrypted repositories:** `id = BLAKE3-keyed(repo_id_key, plaintext)`, using the same no-prefix rule for chunks. Dedup works within a repository, but IDs reveal nothing to the storage provider or to other repositories (§9). Bao's keyed mode needs to be confirmed in the `bao-tree` crate (§17).
+- **Encrypted repositories:** `id = BLAKE3-keyed(repo_id_key, plaintext)`, using the same no-prefix rule for chunks. Dedup works within a repository, but IDs reveal nothing to the storage provider or to other repositories (§9). Keyed Bao works: `outboard.rs` builds and verifies outboards in BLAKE3 keyed mode through `blake3::hazmat` (same tree shape, keyed IV), and the outboard nodes are additionally encrypted at rest (`specs/formats.md` §10.5).
 - The hash covers the **plaintext before compression**, so changing compression settings never changes identity. Cold data can be recompressed harder later, or a better codec adopted, without touching a single manifest.
 - **Verifiable range reads.** BLAKE3 is internally a Merkle tree over 1 KiB blocks. For large-profile chunks the engine stores a **Bao outboard** (the interior tree hashes, about 6% of chunk size at 1 KiB granularity, or about 0.4% at 16 KiB granularity) next to the chunk. A reader fetching any byte range of a 16 MiB chunk can then verify those bytes against the chunk ID **without downloading the whole chunk**. Training data loaders and lazy mounts depend on this. It is the one hashing decision that cannot be retrofitted cheaply, so it is in v1.
 
@@ -124,7 +124,8 @@ header
 frame table      frame_count × (stored_offset u64, stored_len u32)
 frames           each = [transforms → entropy codec](plaintext slice)
                         then, if encrypted, XChaCha20-Poly1305 per frame
-                        (nonce derived from chunk_id ‖ frame_index, tag per frame)
+                        (synthetic nonce = keyed PRF of the frame's AAD and bytes,
+                        stored with the frame; tag per frame; pipeline sealed too)
 ```
 
 - The **pipeline is a list, not a single codec byte**, so new transforms (§5.4) never need a format change.
@@ -357,6 +358,9 @@ Account root key (from passphrase via Argon2id, or device keychain / Secure Encl
 
 - Storage providers see only opaque IDs and ciphertext.
 - Cross-repository dedup is deliberately given up in encrypted mode. Plain convergent encryption would let anyone with the file confirm you hold a given file.
+- **Implemented** (`crypto.rs`, `keys.rs`; bytes in `specs/formats.md` §10). Subkeys come from the master key by `BLAKE3-derive_key` with one context string each. The master key is wrapped by a passphrase (Argon2id, 64 MiB, t = 3) and by a recovery key printed once at `ledger init --encrypt`; a macOS keychain wrapping (non-synchronizable by default, PLAT-6) is a planned third `KeyBackend`. Frames are sealed *after* the codec pipeline, so delta (XOR on plaintext) and compression are unchanged, and the pipeline field itself is sealed, hiding delta bases.
+- **Nonces are synthetic:** `nonce = BLAKE3-keyed(nonce_key, aad ‖ frame_bytes)[..24]`. A nonce derived from `(chunk_id, frame_index)` alone was the v0.2 plan and is unsafe: the same chunk can legitimately be encoded to different bytes (another zstd version, a delta against another base after GC), which would reuse a nonce for a different message. With synthetic nonces, equal inputs give equal ciphertexts (harmless) and different inputs collide only with probability about q²/2¹⁹³, with no counter state across processes or devices.
+- **What leaks** to the storage provider: object kinds, counts and sizes (plaintext length, stored frame lengths), pack sizes and times, and the access pattern and timing. Not: contents, names, structure, delta relationships or any unkeyed hash (`specs/formats.md` §10.8). `meta.db` stays local and plaintext (REQUIREMENTS L-8).
 
 ### Agent-specific threats
 
@@ -492,7 +496,7 @@ Dependencies to reuse rather than reinvent: `fastcdc`, `blake3`, `bao-tree` (ver
 To keep the first product small, v1 (product 2B) **does not** include:
 
 - remote backends or sync between devices
-- encryption, since everything stays on the local disk (the format supports it from day one)
+- encryption by default, since everything stays on the local disk (optional per repository: `ledger init --encrypt`)
 - the search index
 - system-wide process attribution via Endpoint Security
 - network-egress controls against data leaks

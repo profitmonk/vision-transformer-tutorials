@@ -2,7 +2,7 @@
 
 A content-addressed snapshot engine. Today it does one thing for a person: **run an AI agent on a folder, see exactly what it changed, and undo it.** The same engine is designed to grow into agent workspaces and large-scale AI data (see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
 
-Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention, in-session checkpoints, delta compression for fine-tuned checkpoints, verified range reads and `.ledgerignore`. Tested on real data: see [`testing/RESULTS.md`](testing/RESULTS.md).** Runs on Linux; should also run on macOS, which hasn't been tested yet.
+Status: **M0 (format spec), M1/M2 (core, CLI, sessions), packfiles, durable writes, GC/retention, in-session checkpoints, delta compression for fine-tuned checkpoints, verified range reads, `.ledgerignore` and optional encryption at rest. Tested on real data: see [`testing/RESULTS.md`](testing/RESULTS.md).** Runs on Linux; should also run on macOS, which hasn't been tested yet.
 
 ## Try it
 
@@ -35,7 +35,15 @@ ledger gc --keep-days 30 --dry-run  # show what would go
 ledger end 3                        # close a session left running (e.g. if ledger was killed)
 ```
 
-Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`. Run `ledger --help` for the full list.
+Other commands: `snapshot`, `status`, `log`, `show`, `diff`, `cat`, `sessions`, `verify`, `stats`, `events`, `key`. Run `ledger --help` for the full list.
+
+Encrypted repository (contents, names and structure are encrypted at rest):
+
+```sh
+ledger init --encrypt        # asks for a passphrase (or reads LEDGER_PASSPHRASE); prints a recovery key ONCE
+ledger log                   # every command asks again, or uses LEDGER_PASSPHRASE
+LEDGER_RECOVERY_KEY=… ledger key passwd   # lost the passphrase: set a new one with the recovery key
+```
 
 Read part of a big file from a snapshot, verified against its hashes without reading the rest:
 
@@ -78,6 +86,7 @@ Undo:  ledger undo 1    (or: ledger undo 1 <paths>…)
 - **Sessions:** `run`, then `review`, then `accept` or `undo`. Undo refuses if files changed after the session ended, unless forced.
 - **`.ledgerignore`** (root file, `.gitignore` syntax, including `!` negation): matching paths are never snapshotted, and **restore and undo never write or delete them**, even when an older snapshot still contains them. Ignored means "not managed by ledger", so restoring can't overwrite a build directory or a file that became ignored later. Typical: `target/`, `node_modules/`, `.venv/`, `*.log`, and optionally `.git/`. The rules file itself is always tracked.
 - **Verified range reads (Bao outboards):** each multi-frame (large-profile) chunk gets a BLAKE3/Bao outboard at 16 KiB granularity (0.39% of the chunk). A byte range is verified against the chunk ID by reading only the frames that cover it and the outboard nodes on its path to the root. `Repo::read_file_range` maps a file offset through the manifests (including child manifests); `ledger cat --offset --length` uses it. Chunks without an outboard (doc profile, or written before outboards existed) are verified whole. GC deletes the outboards of dead chunks; `verify` rebuilds and compares every outboard.
+- **Encryption at rest** (`ledger init --encrypt`, optional per repository): keyed BLAKE3 object IDs (equal content in two repositories has unrelated IDs), every frame and pipeline sealed with XChaCha20-Poly1305 using synthetic nonces (a keyed PRF of the exact bytes encrypted, so a nonce never repeats for different data whatever zstd or the delta encoder emits), keyed and encrypted Bao outboards so verified range reads still work frame by frame, delta compression unchanged (the XOR runs on plaintext before sealing). The random master key is wrapped by an Argon2id passphrase and a recovery key shown once; a macOS keychain backend is planned. The backend sees ciphertext, keyed IDs, object kinds, sizes and access patterns, never names, contents, structure or unkeyed hashes ([`specs/formats.md`](specs/formats.md) §10). `meta.db` (scan cache, refs, events) stays local and unencrypted.
 - **Hash-chained event log** that detects tampering, and `verify`, which re-hashes every reachable object.
 - **Packfiles:** objects under 1 MiB go into about 32 MiB immutable packs with a checksummed index. A damaged pack is reported, not fatal.
 - **Durable writes:** objects are fsynced before the scan cache or a ref can point at them. An exclusive repository lock prevents two processes writing at once.
@@ -158,7 +167,7 @@ What this confirms:
 ## Known gaps (honest list)
 
 - **Not implemented yet:**
-  - encryption;
+  - the macOS keychain key backend (passphrase and recovery key only), and encrypting refs and events for sync (`RepoKeys::seal_blob` exists; `meta.db` stays local plaintext);
   - remote backends and sync;
   - the search index;
   - prolly-tree splitting for huge directories;
@@ -201,17 +210,18 @@ What this confirms:
 ARCHITECTURE.md        design (v0.3)
 specs/formats.md       byte-level format spec with test vectors (frozen v1)
 crates/ledger-core     engine library: id, objects, frame, chunker, delta, store, outboard, meta,
-                       repo, diff, restore, session, verify, gc
+                       repo, diff, restore, session, verify, gc, crypto, keys
 crates/ledger-cli      `ledger` binary
 bench/gen.py           benchmark data generator
 ```
 
-Tests: `cargo test` runs 108 tests in about 45 s: unit, end-to-end, delta compression, range reads, pinned format vectors, plus adversarial suites:
+Tests: `cargo test` runs TESTCOUNT tests in about TESTTIME: unit, end-to-end, delta compression, range reads, encryption, pinned format vectors, plus adversarial suites:
 
 - `model.rs`: randomized model-based snapshot/restore/undo, comparing contents, modes, symlinks and mtimes, including partial restores;
 - `decoders.rs`: fuzzing every decoder of untrusted bytes, under an allocation guard;
 - `filesystem_edges.rs` and `edge_cases.rs`: awkward names, depth, hard links, sparse files, races, special files;
 - `process_safety.rs`: signals, concurrent processes, SIGKILL mid-snapshot, torn packs, unprivileged runs;
-- `cli_paths.rs`: how CLI paths resolve.
+- `cli_paths.rs`: how CLI paths resolve;
+- `encryption.rs` and `encryption_cli.rs`: round trips, wrong secrets, byte-by-byte tampering, a scan of the whole store for leaked names, contents and unkeyed hashes, keyed IDs across repositories, verified ranges, delta and GC on encrypted repositories; `model.rs` also runs against encrypted repositories.
 
 The heavier variants are `#[ignore]`d: `cargo test -- --ignored` runs 200 model seeds and a 200k-entry directory.

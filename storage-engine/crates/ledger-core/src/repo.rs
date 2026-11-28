@@ -1,5 +1,7 @@
 //! Repository: snapshot a folder into the object store and read it back.
 
+use crate::crypto::RepoKeys;
+use crate::keys::{self, KdfParams, RecoveryKey, Unlock};
 use crate::chunker::{pipeline_for, profile_for, tensor_chunks, tensor_origin, Profile, ORIGIN_PEEK_LEN};
 use crate::delta::{self, DeltaBase};
 use crate::id::{Kind, ObjectId};
@@ -72,6 +74,8 @@ fn store_err(e: anyhow::Error) -> anyhow::Error {
     e.context(StoreWriteError)
 }
 pub const MAIN_REF: &str = "main";
+/// `.ledger/FORMAT` of an encrypted repository (specs/formats.md §10).
+pub const FORMAT_ENCRYPTED: &str = "1+enc";
 
 /// Files modified this recently are not trusted to the scan cache ("racy git"
 /// problem): a write within the same timestamp tick could otherwise be missed.
@@ -388,17 +392,67 @@ impl Repo {
         }
         fs::create_dir_all(dir.join("objects"))?;
         fs::write(dir.join("FORMAT"), "1\n")?;
-        let mut repo = Self::open_at(root)?;
+        let mut repo = Self::open_at(root, &Unlock::Auto)?;
         repo.meta.append_event("init", &format!("format=1 root={}", repo.root.display()))?;
         Ok(repo)
     }
 
-    fn open_at(root: PathBuf) -> Result<Repo> {
+    /// Create an **encrypted** repository (REQUIREMENTS.md §12): a random
+    /// master key, wrapped by `passphrase` (Argon2id with `kdf`) and by a
+    /// recovery key, which is returned and must be shown to the user once.
+    /// `.ledger/FORMAT` is `1+enc`, so builds without encryption refuse it.
+    pub fn init_encrypted(root: &Path, passphrase: &str, kdf: KdfParams) -> Result<(Repo, RecoveryKey)> {
+        let root = root.canonicalize().with_context(|| format!("{} does not exist", root.display()))?;
+        let dir = root.join(LEDGER_DIR);
+        if dir.exists() {
+            bail!("{} is already a ledger repository", root.display());
+        }
+        let (file, _master, recovery) = keys::create(passphrase, kdf)?;
+        fs::create_dir_all(dir.join("objects"))?;
+        file.write(&dir.join(keys::KEYS_FILE))?;
+        fs::write(dir.join("FORMAT"), format!("{FORMAT_ENCRYPTED}\n"))?;
+        let mut repo = Self::open_at(root, &Unlock::passphrase(passphrase))?;
+        repo.meta.append_event("init", &format!("format={FORMAT_ENCRYPTED} root={}", repo.root.display()))?;
+        Ok((repo, recovery))
+    }
+
+    /// Whether objects are encrypted (and IDs keyed).
+    pub fn is_encrypted(&self) -> bool {
+        self.store.keys().is_some()
+    }
+
+    /// Re-wrap the master key under a new passphrase. The recovery key keeps
+    /// working; the old passphrase stops working.
+    pub fn change_passphrase(&self, unlock: &Unlock, new: &str, kdf: KdfParams) -> Result<()> {
+        let path = self.ledger_dir().join(keys::KEYS_FILE);
+        if !self.is_encrypted() {
+            bail!("this repository is not encrypted");
+        }
+        let master = keys::unlock(&path, unlock)?;
+        keys::change_passphrase(&path, &master, new, kdf)
+    }
+
+    fn open_at(root: PathBuf, unlock: &Unlock) -> Result<Repo> {
         let dir = root.join(LEDGER_DIR);
         let fmt = fs::read_to_string(dir.join("FORMAT")).unwrap_or_default();
-        if fmt.trim() != "1" {
-            bail!("unsupported repository format {:?} in {}", fmt.trim(), dir.display());
-        }
+        let encrypted = match fmt.trim() {
+            // A key file next to a plain FORMAT is never ignored: writing
+            // plaintext objects into an encrypted repository would leak them.
+            "1" if dir.join(keys::KEYS_FILE).exists() => {
+                bail!("{} has a key file but FORMAT says unencrypted; refusing to open", dir.display())
+            }
+            "1" => false,
+            FORMAT_ENCRYPTED => true,
+            other => bail!("unsupported repository format {other:?} in {}", dir.display()),
+        };
+        // Unlock before taking the lock: a passphrase prompt must not block
+        // other ledger processes.
+        let repo_keys = if encrypted {
+            let master = keys::unlock(&dir.join(keys::KEYS_FILE), unlock)?;
+            Some(std::sync::Arc::new(RepoKeys::derive(&master)))
+        } else {
+            None
+        };
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -408,8 +462,12 @@ impl Repo {
             }
             Err(fs::TryLockError::Error(e)) => return Err(e).context("locking the repository"),
         }
+        let mut store = ObjectStore::local(&dir.join("objects"))?;
+        if let Some(k) = repo_keys {
+            store = store.with_keys(k);
+        }
         Ok(Repo {
-            store: ObjectStore::local(&dir.join("objects"))?,
+            store,
             meta: Meta::open(&dir.join("meta.db"))?,
             root,
             _lock: lock,
@@ -417,12 +475,20 @@ impl Repo {
     }
 
     /// Open the repository containing `start` (searching parent directories).
+    /// An encrypted repository is unlocked with [`Unlock::Auto`]
+    /// (`LEDGER_PASSPHRASE`, `LEDGER_RECOVERY_KEY`, or the CLI's prompt).
     pub fn open(start: &Path) -> Result<Repo> {
+        Self::open_with(start, &Unlock::Auto)
+    }
+
+    /// [`Self::open`] with an explicit way to unlock an encrypted repository
+    /// (ignored for unencrypted ones).
+    pub fn open_with(start: &Path, unlock: &Unlock) -> Result<Repo> {
         let start = start.canonicalize().with_context(|| format!("{} does not exist", start.display()))?;
         let mut cur = start.as_path();
         loop {
             if cur.join(LEDGER_DIR).is_dir() {
-                return Self::open_at(cur.to_path_buf());
+                return Self::open_at(cur.to_path_buf(), unlock);
             }
             cur = cur.parent().ok_or_else(|| {
                 anyhow!("not inside a ledger repository (run `ledger init` in the folder to protect)")

@@ -18,7 +18,7 @@ Design rationale lives in [`../ARCHITECTURE.md`](../ARCHITECTURE.md). This file 
 - Hash output: 32 bytes.
 - **Text form:** `<prefix>_<base32>`. The base32 is RFC 4648, lowercase, no padding, 52 characters, so a full ID is 54 characters.
 - **Short form:** the first 14 characters. Display only; never stored.
-- **Encrypted repositories** (not in v1) will use keyed BLAKE3 for all kinds. They will be distinguished by the chunk flags bit and the repository config, not by a different ID format.
+- **Encrypted repositories** use keyed BLAKE3 for all kinds (§10.3). They are distinguished by the frame flags bit and `FORMAT`, not by a different ID format.
 
 ## 2. Structured object encoding
 
@@ -87,7 +87,7 @@ Chunks **and** structured objects are stored in this frame. Structured objects u
 |---|---|---|
 | 0 | 4 | magic `"LGC2"` |
 | 4 | 1 | version = 1 |
-| 5 | 1 | flags: bit0 encrypted (must be 0 in v1), bit1 reserved for "has Bao outboard" (v1 writers leave it 0; see §9), other bits 0 |
+| 5 | 1 | flags: bit0 encrypted (0 in unencrypted repositories; see §10.4), bit1 reserved for "has Bao outboard" (v1 writers leave it 0; see §9), other bits 0 |
 | 6 | 2 | reserved = 0 |
 | 8 | 4 | `frame_size`: plaintext bytes per frame |
 | 12 | 8 | `raw_len`: total plaintext bytes. Readers must reject values over 2³² (4 GiB); no writer produces objects near that size |
@@ -172,7 +172,8 @@ Stored frames under **1 MiB** are packed. Larger frames are stored loose (§5). 
 
 ```
 <folder>/.ledger/
-  FORMAT              "1\n"
+  FORMAT              "1\n" ("1+enc\n" for an encrypted repository, §10)
+  keys                wrapped master key of an encrypted repository (§10.2)
   lock                exclusive advisory lock held by any process using the repository
   meta.db             SQLite: refs, events, scan_cache, sessions, settings (e.g. horizon)
   objects/packs/<64 hex chars>.pack            packed small objects (§4)
@@ -253,3 +254,103 @@ A wrong `raw_len` only changes the assumed tree shape. It cannot make forged byt
 **Verification by `verify`:** rebuild the outboard from the chunk's plaintext and compare it byte for byte (this also checks that its root is the chunk ID).
 
 **GC:** an outboard is live exactly when its chunk is live. GC deletes the outboards of unmarked chunks, subject to the same grace period as objects.
+
+## 10. Encrypted repositories
+
+Optional, per repository (`ledger init --encrypt`). Added in v1 without a version bump: unencrypted repositories and every vector in §8 are unchanged. Rationale and threat model: `ARCHITECTURE.md` §9; code: `crypto.rs`, `keys.rs`. Primitives, all from audited RustCrypto / BLAKE3 crates: **BLAKE3** (keyed mode and KDF mode), **XChaCha20-Poly1305** (`chacha20poly1305`), **XChaCha20** (`chacha20`), **Argon2id** (`argon2`, version 0x13).
+
+An encrypted repository has `FORMAT` = `"1+enc\n"` (so readers without encryption support refuse it) and a key file `keys` (§10.2) next to it. Readers must refuse a repository whose `FORMAT` is `"1"` but which has a `keys` file, and, in an encrypted repository, must refuse any object whose flags bit0 is clear.
+
+### 10.1 Key hierarchy
+
+The **master key** is 32 bytes from the OS CSPRNG. It is never stored unwrapped. Subkeys are `BLAKE3-derive_key(context, master_key)`:
+
+| Subkey | Context string | Use |
+|---|---|---|
+| `id_key` | `ledger 2026-11 object id key v1` | keyed BLAKE3 IDs (§10.3), keyed outboards (§10.5) |
+| `enc_key` | `ledger 2026-11 frame encryption key v1` | XChaCha20-Poly1305 for frames and pipelines (§10.4) |
+| `nonce_key` | `ledger 2026-11 frame nonce key v1` | keyed BLAKE3 PRF for nonces (§10.4, §10.5) |
+| `outboard_key` | `ledger 2026-11 outboard encryption key v1` | XChaCha20 keystream for outboard nodes (§10.5) |
+| `meta_key` | `ledger 2026-11 metadata encryption key v1` | XChaCha20-Poly1305 for metadata blobs leaving the device (§10.7) |
+| `index_key` | `ledger 2026-11 index key v1` | reserved for the search index |
+
+### 10.2 Key file (`.ledger/keys`)
+
+Deterministic CBOR (§2 rules), mode 0600, written by temp file + fsync + rename + directory fsync:
+
+```
+[1, "ledger-keys", [wrapping, …]]
+wrapping = [kind: text, kdf: array, nonce: bytes(24), wrapped: bytes(48)]
+```
+
+| `kind` | `kdf` | Key-encryption key (KEK) |
+|---|---|---|
+| `"passphrase"` | `["argon2id", 19, m_cost_kib, t_cost, p_cost, salt: bytes(16)]` | Argon2id(passphrase as UTF-8, salt, m, t, p, output 32 bytes) |
+| `"recovery"` | `["blake3-derive-key"]` | `BLAKE3-derive_key("ledger 2026-11 recovery key wrapping v1", recovery_key)` |
+
+- `wrapped` = XChaCha20-Poly1305(KEK, `nonce`, aad = `utf8("ledger keys v1 " ‖ kind)`, master_key): 32 bytes of ciphertext then the 16-byte tag. `nonce` and `salt` are random. A failed tag means a wrong secret.
+- **Default Argon2id parameters:** m = 65,536 KiB (64 MiB), t = 3, p = 1 (RFC 9106 §4, memory-constrained profile). Readers reject m > 4 GiB, t or p of 0 or over 64, and Argon2 versions other than 19.
+- The **recovery key** is 32 random bytes, shown once at init as 52 lowercase base32 characters (RFC 4648, no padding) in dash-separated groups of 4. It is not stored anywhere.
+- Unknown `kind`s are skipped, so new backends (the planned macOS keychain wrapping, `"keychain"`, `kSecAttrSynchronizable = false` by default per PLAT-6) can be added without a format change. Any one wrapping unlocks; losing all of them loses the data (ENC-6).
+
+### 10.3 Keyed object IDs
+
+| Kind | Encrypted-repository ID |
+|---|---|
+| Chunk | `BLAKE3-keyed(id_key, plaintext)` (no kind byte, so keyed Bao outboards verify against it) |
+| Manifest, tree, commit | `BLAKE3-keyed(id_key, kind_byte ‖ cbor)` |
+
+Same text form, prefixes, keys and pack index layout as §1, §4 and §5. Manifests, trees and commits reference keyed IDs, and `xor` stages name keyed base IDs.
+
+### 10.4 Encrypted object frame
+
+The layout of §3, with flags = `0x01` (exactly; reserved bytes must be 0) and two fields sealed:
+
+| Field | Encrypted content |
+|---|---|
+| `pipe_len`, pipeline | `pipe_len` covers the **sealed pipeline**: `seal(PIPELINE, cbor_pipeline)` |
+| frame table | offsets and lengths of the **sealed frames** |
+| frame data | each frame is `seal(i, encoded_frame_i)`, where `encoded_frame_i` is the output of the §3 pipeline (xor, bg, zstd) |
+
+`frame_size` and `raw_len` stay in clear (range reads need them before decrypting anything). Sealing is the last encoding step and opening the first decoding step, so delta (§3.1) and compression operate on plaintext exactly as in unencrypted repositories.
+
+```
+seal(i, msg) = nonce ‖ XChaCha20-Poly1305(enc_key, nonce, aad, msg)        (ciphertext ‖ tag(16))
+aad          = "LGE1" ‖ kind_byte(1) ‖ object_hash(32) ‖ frame_size u32le ‖ raw_len u64le ‖ i u32le   (53 bytes)
+nonce        = BLAKE3-keyed(nonce_key, aad ‖ msg)[0..24]
+i            = frame index, or 0xFFFFFFFF (PIPELINE) for the pipeline
+```
+
+Each sealed field is 40 bytes longer than its message. The longest pipeline prefix (`[xor, bg, zstd]`) is 114 bytes, within the 128-byte peek of §3.1 rule 5.
+
+**Nonce uniqueness.** The nonce is a PRF of exactly the bytes being encrypted and of their AAD (a "synthetic" nonce). Two encryptions with equal `(aad, msg)` produce identical output, so no keystream is ever reused across different messages; two with different `(aad, msg)` share a nonce only on a 192-bit PRF collision (≤ q²/2¹⁹³ for q encryptions; 2⁻⁹⁷ at 2⁴⁸ frames). This holds whatever zstd emits, whether a chunk is (re)written as a delta or not, and across processes and devices, with no counter state. A nonce derived from `(chunk_id, frame_index)` alone would *not* be safe: the same chunk can legitimately be encoded to different bytes (another zstd version or level, delta against a different base after GC, compression dropped), which would reuse a nonce for a different message.
+
+**Binding.** The AAD binds every frame to its object (kind and ID), position and the cleartext `frame_size` and `raw_len`. Every other header byte is checked exactly by the parser. Any single-byte modification of an encrypted object therefore fails to decode.
+
+### 10.5 Keyed and encrypted outboards
+
+The outboard of §9 is computed in BLAKE3 **keyed** mode under `id_key` (same tree shape and layout; chaining values and merges use the keyed IV, so the root equals the keyed chunk ID). At rest, the bytes after the 16-byte header are XORed with an XChaCha20 keystream: key `outboard_key`, nonce `BLAKE3-keyed(nonce_key, "LGO1" ‖ chunk_hash)[0..24]`, the byte at outboard offset `o ≥ 16` uses keystream byte `o − 16` (block counter starts at 0). Readers decrypt the nodes they fetch, then verify as in §9; no tag is needed because every node is checked against the keyed root. One nonce per chunk ID is safe: a chunk ID determines its outboard bytes.
+
+### 10.6 Test vectors
+
+Master key = 32 bytes of `0x42`.
+
+| Input | Output |
+|---|---|
+| `id_key` | `1672d48b8ee69f526a3d175ba78ea49a33030df93aea8e82865892867bd1137d` |
+| Chunk `b"hello"` keyed ID | `c_2mo5u7gdpa54yemyfcdfjifhqatlng6iwvpfoshi662iuwzgumka` |
+| Manifest CBOR of §8, keyed ID | `m_l2y2j6u6vvbwgtv5ix4hio2lf5diht4lxu4gkp4mwqpoihhgk3rq` |
+| Encrypted frame of `b"hello"`, requested `[zstd(3)]` (dropped), ID as above | `4c474332 01 01 0000 05000000 0500000000000000 2900` sealed pipeline `b7c0e6a7…248fa7` (24-byte nonce, `80` encrypted, tag) `01000000 0000000000000000 2d000000` sealed frame `b7b4b22e…539e98` |
+| Keyed outboard of the 40,000 bytes of §8 (chunk `c_wjsenzzsmzdc4piidcfjjnjblfyuxtmgricaogqzswnpufydcyfa`) | header as in §8, nodes `41c78e77…`; stored (encrypted) nodes `9facfdd5…` |
+
+Full hex in `tests/format_vectors.rs` (`encrypted_vectors`). Encryption is deterministic, so the whole frame is pinned. The AEAD and keystream bytes were cross-checked against libsodium.
+
+### 10.7 Metadata leaving the device (ENC-7)
+
+`meta.db` stays local and unencrypted (protect it with OS disk encryption). Metadata that a sync backend uploads (refs, the event log) must be sealed with `RepoKeys::seal_blob(context, plaintext)`: `nonce(24, random) ‖ XChaCha20-Poly1305(meta_key, nonce, aad = utf8(context), plaintext)`, where `context` names the blob (e.g. `"ref main"`) so one blob cannot be replayed as another. Commits, trees and manifests are already objects, hence encrypted.
+
+### 10.8 What the storage backend can see (ENC-1)
+
+**Visible:** ciphertext; keyed object IDs and each object's kind (pack index, loose key suffix); `raw_len` and `frame_size` of every object, stored frame lengths (approximate file sizes and per-frame compressibility); the number of objects of each kind (roughly how many file versions and directory versions exist, not which belongs where); pack sizes and modification times; the access pattern and timing of every read and write (which objects a restore or range read touches, that a delta chunk is read together with its base, when snapshots happen).
+
+**Not visible:** file contents, file and directory names, the tree structure (which tree contains what), symlink targets, modes, mtimes, commit messages and authors, delta relationships (sealed pipelines), and any unkeyed hash of plaintext. Equal content in two repositories has unrelated IDs (ENC-4).

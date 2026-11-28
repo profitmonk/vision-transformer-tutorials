@@ -20,6 +20,11 @@ rusqlite.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 zstd.workspace = true
+chacha20poly1305.workspace = true
+chacha20.workspace = true
+argon2.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 walkdir.workspace = true

@@ -10,7 +10,7 @@
 //! ```text
 //! magic        4  "LGC2"
 //! version      1  = 1
-//! flags        1  bit0 encrypted (reserved, must be 0 in v1), bit1 has_outboard
+//! flags        1  bit0 encrypted (§10 of specs/formats.md), bit1 has_outboard (never set)
 //! reserved     2  = 0
 //! frame_size   4  plaintext bytes per frame (last frame may be shorter)
 //! raw_len      8  total plaintext length
@@ -26,7 +26,16 @@
 //! offsets before the other stages ran. Decoding needs the base's plaintext, so
 //! [`decode_chunk`] refuses delta chunks; `ObjectStore::get_chunk` fetches and
 //! verifies the base, then calls [`decode_delta_chunk`].
+//!
+//! An **encrypted** object (flags bit0, `crypto.rs`) has the same layout, but
+//! the pipeline field and every frame are sealed with XChaCha20-Poly1305:
+//! `nonce(24) ‖ ciphertext ‖ tag(16)`. Sealing is the last step of encoding
+//! (after xor, bg and zstd) and opening the first step of decoding, so delta
+//! and compression work on plaintext exactly as in unencrypted repositories.
+//! Every function that reads or writes frames has a `*_sealed` form taking an
+//! optional [`Sealer`]; the unsealed forms refuse encrypted objects.
 
+use crate::crypto::{Sealer, PIPELINE_INDEX};
 use crate::id::{Kind, ObjectId};
 use crate::objects::{from_cbor, to_cbor};
 use anyhow::{anyhow, bail, Result};
@@ -214,7 +223,12 @@ fn unapply(data: &[u8], stages: &[Stage], raw_len: usize, base: &[u8]) -> Result
 /// `frame_size = None` stores the chunk as a single frame (doc profile).
 /// Returns the encoded bytes; compression is dropped if it doesn't pay (§5.4).
 pub fn encode_chunk(plain: &[u8], stages: &[Stage], frame_size: Option<u32>) -> Result<Vec<u8>> {
-    encode_frames(plain, stages.to_vec(), frame_size, &[])
+    encode_frames(plain, stages.to_vec(), frame_size, &[], None)
+}
+
+/// [`encode_chunk`], then seal the pipeline and every frame if `seal` is given.
+pub fn encode_chunk_sealed(plain: &[u8], stages: &[Stage], frame_size: Option<u32>, seal: Option<&Sealer>) -> Result<Vec<u8>> {
+    encode_frames(plain, stages.to_vec(), frame_size, &[], seal)
 }
 
 /// Encode plaintext as a delta chunk against `base`, the plaintext of chunk
@@ -229,12 +243,25 @@ pub fn encode_delta_chunk(
     stages: &[Stage],
     frame_size: Option<u32>,
 ) -> Result<Vec<u8>> {
-    let mut pipeline = vec![Stage::Xor(*base_id.hash())];
-    pipeline.extend_from_slice(stages);
-    encode_frames(plain, pipeline, frame_size, base)
+    encode_delta_chunk_sealed(plain, base_id, base, stages, frame_size, None)
 }
 
-fn encode_frames(plain: &[u8], mut stages: Vec<Stage>, frame_size: Option<u32>, base: &[u8]) -> Result<Vec<u8>> {
+/// [`encode_delta_chunk`], sealed if `seal` is given. The XOR runs on
+/// plaintext, before compression and encryption.
+pub fn encode_delta_chunk_sealed(
+    plain: &[u8],
+    base_id: &ObjectId,
+    base: &[u8],
+    stages: &[Stage],
+    frame_size: Option<u32>,
+    seal: Option<&Sealer>,
+) -> Result<Vec<u8>> {
+    let mut pipeline = vec![Stage::Xor(*base_id.hash())];
+    pipeline.extend_from_slice(stages);
+    encode_frames(plain, pipeline, frame_size, base, seal)
+}
+
+fn encode_frames(plain: &[u8], mut stages: Vec<Stage>, frame_size: Option<u32>, base: &[u8], seal: Option<&Sealer>) -> Result<Vec<u8>> {
     let fs = match frame_size {
         Some(fs) if (fs as usize) < plain.len() => fs as usize,
         _ => plain.len().max(1),
@@ -256,12 +283,26 @@ fn encode_frames(plain: &[u8], mut stages: Vec<Stage>, frame_size: Option<u32>, 
         encoded.push(apply(s, &stages, base_slice(base, i * fs, s.len()))?);
     }
 
-    let pipe = encode_pipeline(&stages);
+    let mut pipe = encode_pipeline(&stages);
+    let mut flags = 0u8;
+    if let Some(seal) = seal {
+        // Sealing happens after the pipeline (and the "did it pay" decision
+        // above), so the encoded bytes are what the cipher consumes.
+        if encoded.len() >= PIPELINE_INDEX as usize {
+            bail!("too many frames to encrypt");
+        }
+        let (fs32, raw) = (fs as u32, plain.len() as u64);
+        for (i, e) in encoded.iter_mut().enumerate() {
+            *e = seal.seal(fs32, raw, i as u32, e)?;
+        }
+        pipe = seal.seal(fs32, raw, PIPELINE_INDEX, &pipe)?;
+        flags |= FLAG_ENCRYPTED;
+    }
     let data_len: usize = encoded.iter().map(Vec::len).sum();
     let mut out = Vec::with_capacity(32 + pipe.len() + encoded.len() * 12 + data_len);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
-    out.push(0); // flags
+    out.push(flags);
     out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&(fs as u32).to_le_bytes());
     out.extend_from_slice(&(plain.len() as u64).to_le_bytes());
@@ -288,7 +329,12 @@ pub struct ChunkHeader {
     /// (offset relative to data start, stored length)
     pub frames: Vec<(u64, u32)>,
     pub data_offset: usize,
+    /// Flags bit0: the pipeline and frames are sealed (`crypto.rs`).
+    pub encrypted: bool,
 }
+
+/// Flags bit0.
+pub const FLAG_ENCRYPTED: u8 = 1;
 
 fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     let end = pos.checked_add(n).filter(|&e| e <= b.len()).ok_or_else(|| anyhow!("truncated chunk"))?;
@@ -297,8 +343,11 @@ fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     Ok(s)
 }
 
-/// Parse the fixed fields and the pipeline: `(frame_size, raw_len, stages)`.
-fn parse_prefix(b: &[u8], p: &mut usize) -> Result<(u32, u64, Vec<Stage>)> {
+/// Parse the fixed fields and the pipeline: `(frame_size, raw_len, stages, encrypted)`.
+///
+/// With `seal` (an encrypted repository) the object must be encrypted, and
+/// its pipeline is opened; without, encrypted objects are refused.
+fn parse_prefix(b: &[u8], p: &mut usize, seal: Option<&Sealer>) -> Result<(u32, u64, Vec<Stage>, bool)> {
     if take(b, p, 4)? != MAGIC {
         bail!("bad chunk magic");
     }
@@ -307,35 +356,55 @@ fn parse_prefix(b: &[u8], p: &mut usize) -> Result<(u32, u64, Vec<Stage>)> {
         bail!("chunk version {version} not supported");
     }
     let flags = take(b, p, 1)?[0];
-    if flags & 1 != 0 {
-        bail!("encrypted chunks are not supported in this build");
+    let encrypted = flags & FLAG_ENCRYPTED != 0;
+    let reserved = take(b, p, 2)?;
+    match seal {
+        None if encrypted => bail!("object is encrypted, but the repository was opened without its key"),
+        Some(_) if !encrypted => bail!("integrity error: unencrypted object in an encrypted repository"),
+        // Encrypted objects are strict about every cleartext byte.
+        Some(_) if flags != FLAG_ENCRYPTED || reserved != [0, 0] => bail!("bad flags or reserved bytes in encrypted object"),
+        _ => {}
     }
-    take(b, p, 2)?;
     let frame_size = u32::from_le_bytes(take(b, p, 4)?.try_into()?);
     let raw_len = u64::from_le_bytes(take(b, p, 8)?.try_into()?);
     if raw_len > MAX_RAW_LEN {
         bail!("chunk claims {raw_len} bytes, over the {MAX_RAW_LEN}-byte limit");
     }
     let pipe_len = u16::from_le_bytes(take(b, p, 2)?.try_into()?) as usize;
-    let stages = decode_pipeline(take(b, p, pipe_len)?)?;
-    Ok((frame_size, raw_len, stages))
+    let field = take(b, p, pipe_len)?;
+    let stages = match seal {
+        Some(s) => decode_pipeline(&s.open(frame_size, raw_len, PIPELINE_INDEX, field)?)?,
+        None => decode_pipeline(field)?,
+    };
+    Ok((frame_size, raw_len, stages, encrypted))
 }
 
 /// Leading bytes of a stored chunk that [`peek_header`] needs for every
-/// pipeline written today (the longest prefix, with `[xor, bg, zstd]`, is 74 bytes).
+/// pipeline written today (the longest prefix, with `[xor, bg, zstd]`, is 74
+/// bytes; 114 when encrypted, the sealed pipeline adding 40).
 pub const HEADER_PEEK_LEN: usize = 128;
 
 /// `(raw_len, stages)` from the first bytes of a stored chunk, without the
 /// frame table, so delta bases can be found with a small ranged read. Fails
 /// (as truncated) if the pipeline extends past the end of `b`.
 pub fn peek_header(b: &[u8]) -> Result<(u64, Vec<Stage>)> {
-    let (_, raw_len, stages) = parse_prefix(b, &mut 0)?;
+    peek_header_sealed(b, None)
+}
+
+/// [`peek_header`] for an object that may be encrypted (`seal` given).
+pub fn peek_header_sealed(b: &[u8], seal: Option<&Sealer>) -> Result<(u64, Vec<Stage>)> {
+    let (_, raw_len, stages, _) = parse_prefix(b, &mut 0, seal)?;
     Ok((raw_len, stages))
 }
 
 pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
+    parse_header_sealed(b, None)
+}
+
+/// [`parse_header`] for an object that may be encrypted (`seal` given).
+pub fn parse_header_sealed(b: &[u8], seal: Option<&Sealer>) -> Result<ChunkHeader> {
     let mut p = 0;
-    let (frame_size, raw_len, stages) = parse_prefix(b, &mut p)?;
+    let (frame_size, raw_len, stages, encrypted) = parse_prefix(b, &mut p, seal)?;
     let count = u32::from_le_bytes(take(b, &mut p, 4)?.try_into()?) as usize;
     if count > (b.len() - p) / 12 {
         bail!("truncated chunk: frame table of {count} entries does not fit");
@@ -353,7 +422,7 @@ pub fn parse_header(b: &[u8]) -> Result<ChunkHeader> {
     if count != expected {
         bail!("frame count {count} does not match raw_len {raw_len} / frame_size {frame_size}");
     }
-    Ok(ChunkHeader { frame_size, raw_len, stages, frames, data_offset: p })
+    Ok(ChunkHeader { frame_size, raw_len, stages, frames, data_offset: p, encrypted })
 }
 
 /// Largest plaintext any stored object may claim (specs/formats.md §3).
@@ -382,8 +451,23 @@ impl ChunkHeader {
     /// Delta chunks are refused: their frames need the base's bytes, so the
     /// object store decodes them whole through the chain instead.
     pub fn decode_frame_bytes(&self, i: usize, stored: &[u8]) -> Result<Vec<u8>> {
+        self.decode_frame_bytes_sealed(i, stored, None)
+    }
+
+    /// [`Self::decode_frame_bytes`] for a possibly encrypted object.
+    pub fn decode_frame_bytes_sealed(&self, i: usize, stored: &[u8], seal: Option<&Sealer>) -> Result<Vec<u8>> {
         self.refuse_delta()?;
-        unapply(stored, &self.stages, self.frame_raw_len(i), &[])
+        let opened = self.open_frame(i, stored, seal)?;
+        unapply(&opened, &self.stages, self.frame_raw_len(i), &[])
+    }
+
+    /// The frame's pipeline-encoded bytes: decrypted if the object is encrypted.
+    fn open_frame<'a>(&self, i: usize, stored: &'a [u8], seal: Option<&Sealer>) -> Result<std::borrow::Cow<'a, [u8]>> {
+        match (self.encrypted, seal) {
+            (false, _) => Ok(stored.into()),
+            (true, Some(s)) => Ok(s.open(self.frame_size, self.raw_len, i as u32, stored)?.into()),
+            (true, None) => bail!("object is encrypted, but the repository was opened without its key"),
+        }
     }
 
     fn frame_raw_len(&self, i: usize) -> usize {
@@ -393,7 +477,7 @@ impl ChunkHeader {
     }
 
     /// `base` is the base chunk's whole plaintext (empty for non-delta chunks).
-    fn decode_frame(&self, b: &[u8], i: usize, base: &[u8]) -> Result<Vec<u8>> {
+    fn decode_frame(&self, b: &[u8], i: usize, base: &[u8], seal: Option<&Sealer>) -> Result<Vec<u8>> {
         let (off, len) = self.frames[i];
         let start = (self.data_offset as u64).checked_add(off);
         let end = start.and_then(|s| s.checked_add(len as u64)).filter(|&e| e <= b.len() as u64);
@@ -401,14 +485,15 @@ impl ChunkHeader {
             bail!("frame {i} extends past end of chunk");
         };
         let raw = self.frame_raw_len(i);
-        unapply(&b[start as usize..end as usize], &self.stages, raw, base_slice(base, i * self.frame_size as usize, raw))
+        let opened = self.open_frame(i, &b[start as usize..end as usize], seal)?;
+        unapply(&opened, &self.stages, raw, base_slice(base, i * self.frame_size as usize, raw))
     }
 
-    fn decode_all(&self, b: &[u8], base: &[u8]) -> Result<Vec<u8>> {
+    fn decode_all(&self, b: &[u8], base: &[u8], seal: Option<&Sealer>) -> Result<Vec<u8>> {
         // raw_len is an untrusted claim: don't preallocate from it unbounded.
         let mut out = Vec::with_capacity((self.raw_len as usize).min(MAX_UNTRUSTED_PREALLOC));
         for i in 0..self.frames.len() {
-            out.extend(self.decode_frame(b, i, base)?);
+            out.extend(self.decode_frame(b, i, base, seal)?);
         }
         Ok(out)
     }
@@ -432,19 +517,29 @@ pub fn delta_base_of(stages: &[Stage]) -> Option<ObjectId> {
 /// Decode a whole stored chunk to plaintext. Callers verify the hash.
 /// Delta chunks are refused: they need their base ([`decode_delta_chunk`]).
 pub fn decode_chunk(b: &[u8]) -> Result<Vec<u8>> {
-    let h = parse_header(b)?;
+    decode_chunk_sealed(b, None)
+}
+
+/// [`decode_chunk`] for a possibly encrypted object.
+pub fn decode_chunk_sealed(b: &[u8], seal: Option<&Sealer>) -> Result<Vec<u8>> {
+    let h = parse_header_sealed(b, seal)?;
     h.refuse_delta()?;
-    h.decode_all(b, &[])
+    h.decode_all(b, &[], seal)
 }
 
 /// Decode a delta chunk given its base chunk's plaintext, which the caller
 /// has already verified. Callers verify the result's hash too.
 pub fn decode_delta_chunk(b: &[u8], base: &[u8]) -> Result<Vec<u8>> {
-    let h = parse_header(b)?;
+    decode_delta_chunk_sealed(b, base, None)
+}
+
+/// [`decode_delta_chunk`] for a possibly encrypted object.
+pub fn decode_delta_chunk_sealed(b: &[u8], base: &[u8], seal: Option<&Sealer>) -> Result<Vec<u8>> {
+    let h = parse_header_sealed(b, seal)?;
     if h.delta_base().is_none() {
         bail!("not a delta chunk");
     }
-    h.decode_all(b, base)
+    h.decode_all(b, base, seal)
 }
 
 /// Decode only the frames covering `[start, start+len)`.
@@ -463,7 +558,7 @@ pub fn decode_range(b: &[u8], start: u64, len: u64) -> Result<Vec<u8>> {
     let last = ((end - 1) / fs) as usize;
     let mut buf = Vec::new();
     for i in first..=last {
-        buf.extend(h.decode_frame(b, i, &[])?);
+        buf.extend(h.decode_frame(b, i, &[], None)?);
     }
     let skip = (start - first as u64 * fs) as usize;
     Ok(buf[skip..skip + len as usize].to_vec())

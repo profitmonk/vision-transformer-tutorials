@@ -5,7 +5,13 @@
 //! [`PACK_TARGET`] bytes. Large chunks are stored as loose objects. Packing is
 //! implemented over the [`Backend`] trait, so it works the same on object
 //! storage as on local disk.
+//!
+//! **Encrypted repositories** (`crypto.rs`): with [`ObjectStore::with_keys`],
+//! every ID is keyed, every object is sealed when written and opened when
+//! read, and outboard nodes are encrypted. The store is the only place that
+//! touches keys; everything above it sees plaintext and IDs as before.
 
+use crate::crypto::{RepoKeys, Sealer};
 use crate::frame::{self, ChunkHeader, Stage};
 use crate::id::{Kind, ObjectId};
 use crate::outboard::{self, NODE_LEN};
@@ -15,7 +21,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 /// Stored objects at least this big are written loose; smaller ones are packed.
@@ -273,6 +279,8 @@ pub struct ObjectStore {
     packs: RwLock<HashMap<String, PackInfo>>,
     pending: Mutex<PackBuilder>,
     load_errors: Vec<String>,
+    /// Present in an encrypted repository.
+    keys: Option<Arc<RepoKeys>>,
 }
 
 impl ObjectStore {
@@ -283,6 +291,7 @@ impl ObjectStore {
             packs: RwLock::new(HashMap::new()),
             pending: Mutex::new(PackBuilder::new()),
             load_errors: Vec::new(),
+            keys: None,
         };
         s.load_packs()?;
         Ok(s)
@@ -290,6 +299,44 @@ impl ObjectStore {
 
     pub fn local(path: &Path) -> Result<Self> {
         Self::new(Box::new(LocalBackend::new(path)?))
+    }
+
+    /// Make this the store of an encrypted repository: keyed IDs, sealed
+    /// frames, encrypted outboards. Every object must then be encrypted.
+    pub fn with_keys(mut self, keys: Arc<RepoKeys>) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
+    /// The repository keys, if it is encrypted.
+    pub fn keys(&self) -> Option<&Arc<RepoKeys>> {
+        self.keys.as_ref()
+    }
+
+    fn id_key(&self) -> Option<&[u8; 32]> {
+        self.keys.as_deref().map(RepoKeys::id_key)
+    }
+
+    fn sealer(&self, id: &ObjectId) -> Option<Sealer<'_>> {
+        self.keys.as_deref().map(|k| k.sealer(id))
+    }
+
+    /// ID of a chunk with this plaintext, in this repository.
+    pub fn chunk_id(&self, plain: &[u8]) -> ObjectId {
+        ObjectId::for_chunk_keyed(self.id_key(), plain)
+    }
+
+    /// ID of a structured object with this encoding, in this repository.
+    pub fn object_id(&self, kind: Kind, encoded: &[u8]) -> ObjectId {
+        ObjectId::for_object_keyed(self.id_key(), kind, encoded)
+    }
+
+    /// Store outboard `ob` of chunk `id`, encrypted in an encrypted repository.
+    fn put_outboard(&self, id: &ObjectId, mut ob: Vec<u8>) -> Result<bool> {
+        if let Some(k) = &self.keys {
+            k.crypt_outboard(id, 0, &mut ob);
+        }
+        self.backend.put(&outboard_key(id), &ob)
     }
 
     fn load_packs(&mut self) -> Result<()> {
@@ -417,14 +464,14 @@ impl ObjectStore {
     }
 
     pub fn put_chunk(&self, plain: &[u8], stages: &[Stage], frame_size: Option<u32>) -> Result<PutChunk> {
-        let (id, outboard) = chunk_id_and_outboard(plain, frame_size);
+        let (id, outboard) = self.chunk_id_and_outboard(plain, frame_size);
         if self.has(&id)? {
             return Ok(PutChunk { id, new: false, stored_len: 0 });
         }
-        let enc = frame::encode_chunk(plain, stages, frame_size)?;
+        let enc = frame::encode_chunk_sealed(plain, stages, frame_size, self.sealer(&id).as_ref())?;
         if let Some(ob) = outboard {
             // Before the chunk, so a stored multi-frame chunk always has one.
-            self.backend.put(&outboard_key(&id), &ob)?;
+            self.put_outboard(&id, ob)?;
         }
         let new = self.put_encoded(id, &enc, false)?;
         Ok(PutChunk { id, new, stored_len: if new { enc.len() as u64 } else { 0 } })
@@ -451,9 +498,9 @@ impl ObjectStore {
 
     /// Store a structured object (manifest, tree, commit) zstd-compressed.
     pub fn put_object(&self, kind: Kind, encoded: &[u8]) -> Result<ObjectId> {
-        let id = ObjectId::for_object(kind, encoded);
+        let id = self.object_id(kind, encoded);
         if !self.has(&id)? {
-            let enc = frame::encode_chunk(encoded, &[Stage::Zstd(3)], None)?;
+            let enc = frame::encode_chunk_sealed(encoded, &[Stage::Zstd(3)], None, self.sealer(&id).as_ref())?;
             self.put_encoded(id, &enc, false)?;
         }
         Ok(id)
@@ -462,8 +509,8 @@ impl ObjectStore {
     /// Read and verify a structured object.
     pub fn get_object(&self, id: &ObjectId) -> Result<Vec<u8>> {
         let raw = self.get_raw(id)?;
-        let bytes = frame::decode_chunk(&raw).with_context(|| format!("decoding {id}"))?;
-        if ObjectId::for_object(id.kind(), &bytes) != *id {
+        let bytes = frame::decode_chunk_sealed(&raw, self.sealer(id).as_ref()).with_context(|| format!("decoding {id}"))?;
+        if self.object_id(id.kind(), &bytes) != *id {
             bail!("integrity error: object {id} does not match its hash");
         }
         Ok(bytes)
@@ -546,16 +593,18 @@ impl ObjectStore {
     /// Read and verify a chunk, following at most `hops` delta bases.
     fn get_chunk_within(&self, id: &ObjectId, hops: usize) -> Result<Vec<u8>> {
         let raw = self.get_raw(id)?;
-        let plain = match frame::parse_header(&raw).with_context(|| format!("decoding {id}"))?.delta_base() {
-            None => frame::decode_chunk(&raw),
+        let seal = self.sealer(id);
+        let seal = seal.as_ref();
+        let plain = match frame::parse_header_sealed(&raw, seal).with_context(|| format!("decoding {id}"))?.delta_base() {
+            None => frame::decode_chunk_sealed(&raw, seal),
             Some(_) if hops == 0 => bail!("delta chain longer than {MAX_DELTA_DEPTH}"),
             Some(base) => {
                 let base_plain = self.get_chunk_within(&base, hops - 1)?;
-                frame::decode_delta_chunk(&raw, &base_plain)
+                frame::decode_delta_chunk_sealed(&raw, &base_plain, seal)
             }
         }
         .with_context(|| format!("decoding {id}"))?;
-        if ObjectId::for_chunk(&plain) != *id {
+        if self.chunk_id(&plain) != *id {
             bail!("integrity error: chunk {id} does not match its hash");
         }
         Ok(plain)
@@ -593,11 +642,12 @@ impl ObjectStore {
     /// the header alone: no decoding and no hash check. GC, verify and the
     /// writer's depth check use this.
     pub fn peek_chunk(&self, id: &ObjectId) -> Result<(u64, Option<ObjectId>)> {
-        let (raw_len, stages) = match frame::peek_header(&self.raw_prefix(id)?) {
+        let seal = self.sealer(id);
+        let (raw_len, stages) = match frame::peek_header_sealed(&self.raw_prefix(id)?, seal.as_ref()) {
             Ok(h) => h,
             // A pipeline longer than the peek: parse the full header instead.
             Err(_) => {
-                let h = frame::parse_header(&self.get_raw(id)?).with_context(|| format!("decoding {id}"))?;
+                let h = frame::parse_header_sealed(&self.get_raw(id)?, seal.as_ref()).with_context(|| format!("decoding {id}"))?;
                 (h.raw_len, h.stages)
             }
         };
@@ -631,7 +681,7 @@ impl ObjectStore {
         frame_size: Option<u32>,
         base: &ObjectId,
     ) -> Result<(PutChunk, bool)> {
-        let (id, outboard) = chunk_id_and_outboard(plain, frame_size);
+        let (id, outboard) = self.chunk_id_and_outboard(plain, frame_size);
         if (plain.len() as u64) < MIN_DELTA_CHUNK || self.has(&id)? || self.delta_depth(base)? >= MAX_DELTA_DEPTH {
             return Ok((self.put_chunk(plain, stages, frame_size)?, false));
         }
@@ -640,9 +690,13 @@ impl ObjectStore {
             // A damaged base must not block snapshots: store this chunk whole.
             Err(_) => return Ok((self.put_chunk(plain, stages, frame_size)?, false)),
         };
+        // Base lookup and the XOR use plaintext and keyed IDs; sealing is the
+        // encoders' last step, so delta and encryption compose.
+        let seal = self.sealer(&id);
+        let seal = seal.as_ref();
         let (full, delta) = rayon::join(
-            || frame::encode_chunk(plain, stages, frame_size),
-            || frame::encode_delta_chunk(plain, base, &base_plain, stages, frame_size),
+            || frame::encode_chunk_sealed(plain, stages, frame_size, seal),
+            || frame::encode_delta_chunk_sealed(plain, base, &base_plain, stages, frame_size, seal),
         );
         let (full, delta) = (full?, delta?);
         // If the delta pipeline didn't compress, the encoder dropped it and
@@ -652,7 +706,7 @@ impl ObjectStore {
         if let Some(ob) = outboard {
             // The outboard depends only on the plaintext, so delta chunks get one
             // too (it verifies whole-chunk reads; ranges decode the chain anyway).
-            self.backend.put(&outboard_key(&id), &ob)?;
+            self.put_outboard(&id, ob)?;
         }
         let new = self.put_encoded(id, &enc, false)?;
         Ok((PutChunk { id, new, stored_len: if new { enc.len() as u64 } else { 0 } }, use_delta && new))
@@ -696,15 +750,18 @@ fn wants_outboard(len: usize, frame_size: Option<u32>) -> bool {
     frame_size.is_some_and(|fs| len > fs as usize)
 }
 
-/// A chunk's ID, plus its outboard if it gets one. Building the outboard
-/// computes the standard BLAKE3 root anyway (tested against `blake3::hash`),
-/// so those chunks are hashed once, not twice.
-fn chunk_id_and_outboard(plain: &[u8], frame_size: Option<u32>) -> (ObjectId, Option<Vec<u8>>) {
-    if wants_outboard(plain.len(), frame_size) {
-        let (root, ob) = outboard::build(plain);
-        (ObjectId::new(Kind::Chunk, root), Some(ob))
-    } else {
-        (ObjectId::for_chunk(plain), None)
+impl ObjectStore {
+    /// A chunk's ID, plus its (plaintext) outboard if it gets one. Building
+    /// the outboard computes the BLAKE3 root anyway (keyed in an encrypted
+    /// repository; tested against `blake3::hash` / `keyed_hash`), so those
+    /// chunks are hashed once, not twice.
+    fn chunk_id_and_outboard(&self, plain: &[u8], frame_size: Option<u32>) -> (ObjectId, Option<Vec<u8>>) {
+        if wants_outboard(plain.len(), frame_size) {
+            let (root, ob) = outboard::build_keyed(self.id_key(), plain);
+            (ObjectId::new(Kind::Chunk, root), Some(ob))
+        } else {
+            (self.chunk_id(plain), None)
+        }
     }
 }
 
@@ -780,7 +837,7 @@ impl ObjectStore {
         if need > head.len() {
             head = self.read_stored(at, id, 0, need as u64)?;
         }
-        let h = frame::parse_header(&head).with_context(|| format!("decoding {id}"))?;
+        let h = frame::parse_header_sealed(&head, self.sealer(id).as_ref()).with_context(|| format!("decoding {id}"))?;
         if h.frame_size == 0 && h.raw_len > 0 {
             bail!("decoding {id}: frame size 0");
         }
@@ -800,9 +857,10 @@ impl ObjectStore {
         let hi = frames.iter().map(|f| f.0 + f.1 as u64).max().unwrap();
         let stored = self.read_stored(at, id, h.data_offset as u64 + lo, hi - lo)?;
         let mut out = Vec::with_capacity(((last - first + 1) as u64 * fs) as usize);
+        let seal = self.sealer(id);
         for (i, &(off, len)) in (first..).zip(frames) {
             let bytes = &stored[(off - lo) as usize..(off - lo) as usize + len as usize];
-            out.extend(h.decode_frame_bytes(i, bytes).with_context(|| format!("decoding {id} frame {i}"))?);
+            out.extend(h.decode_frame_bytes_sealed(i, bytes, seal.as_ref()).with_context(|| format!("decoding {id} frame {i}"))?);
         }
         Ok((first as u64 * fs, out))
     }
@@ -822,11 +880,14 @@ impl ObjectStore {
             // The first read starts at 0 to include the header.
             let from = if i == 0 { 0 } else { outboard::node_offset(need[i]) };
             let to = outboard::node_offset(need[j]) + NODE_LEN as u64;
-            let bytes = match self.backend.get_range(&key, from, to - from) {
+            let mut bytes = match self.backend.get_range(&key, from, to - from) {
                 Ok(b) => b,
                 Err(_) if i == 0 && !self.backend.exists(&key)? => return Ok(None),
                 Err(e) => return Err(e.context(format!("reading outboard of {id}"))),
             };
+            if let Some(k) = &self.keys {
+                k.crypt_outboard(id, from, &mut bytes);
+            }
             if i == 0 && outboard::parse_header(&bytes).with_context(|| format!("outboard of {id}"))? != raw_len {
                 bail!("integrity error: outboard of {id} is for a different length");
             }
@@ -860,7 +921,7 @@ impl ObjectStore {
             return Ok(self.get_chunk(id)?[start as usize..end as usize].to_vec());
         };
         let (base, buf) = self.decode_frames(&at, id, &h, gs, ge)?;
-        outboard::verify_range(id.hash(), h.raw_len, &nodes, gs, &buf[(gs - base) as usize..(ge - base) as usize])
+        outboard::verify_range_keyed(self.id_key(), id.hash(), h.raw_len, &nodes, gs, &buf[(gs - base) as usize..(ge - base) as usize])
             .with_context(|| format!("verifying {id}"))?;
         Ok(trim(buf, base, start, end))
     }
@@ -870,27 +931,32 @@ impl ObjectStore {
     /// every node is right). Returns the plaintext length.
     pub fn verify_chunk(&self, id: &ObjectId) -> Result<(u64, OutboardCheck)> {
         let raw = self.get_raw(id)?;
-        let header = frame::parse_header(&raw).with_context(|| format!("decoding {id}"))?;
+        let seal = self.sealer(id);
+        let header = frame::parse_header_sealed(&raw, seal.as_ref()).with_context(|| format!("decoding {id}"))?;
         let frames = header.frames.len();
         let plain = if header.delta_base().is_some() {
             // Decodes and hash-checks the whole chain.
             self.get_chunk(id)?
         } else {
-            frame::decode_chunk(&raw).with_context(|| format!("decoding {id}"))?
+            frame::decode_chunk_sealed(&raw, seal.as_ref()).with_context(|| format!("decoding {id}"))?
         };
         let key = outboard_key(id);
         let check = if self.backend.exists(&key)? {
             // One hashing pass checks both: the rebuilt root is the chunk hash.
-            let (root, ob) = outboard::build(&plain);
+            let (root, ob) = outboard::build_keyed(self.id_key(), &plain);
             if root != *id.hash() {
                 bail!("integrity error: chunk {id} does not match its hash");
             }
-            if self.backend.get(&key)? != ob {
+            let mut stored = self.backend.get(&key)?;
+            if let Some(k) = &self.keys {
+                k.crypt_outboard(id, 0, &mut stored);
+            }
+            if stored != ob {
                 bail!("integrity error: outboard of {id} is inconsistent with the chunk");
             }
             OutboardCheck::Consistent
         } else {
-            if ObjectId::for_chunk(&plain) != *id {
+            if self.chunk_id(&plain) != *id {
                 bail!("integrity error: chunk {id} does not match its hash");
             }
             if frames > 1 { OutboardCheck::Missing } else { OutboardCheck::NotNeeded }

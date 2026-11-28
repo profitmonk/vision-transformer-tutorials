@@ -158,7 +158,7 @@ These requirements exist because Ledger will run on folders that other software 
 | PLAT-3 | A provider evicting and re-downloading a file (metadata changes, identical content) MUST NOT appear as a content change. | It would cause spurious review noise and needless rehashing. | 🟡 (diff is content-based; MtimeOnly is hidden) |
 | PLAT-4 | Ledger sync (§13) MUST refuse to sync a folder that another sync engine also manages, unless the user overrides. | Two sync engines on one folder form a write loop: Ledger restores, iCloud uploads, the other device downloads, Ledger's watcher snapshots… Conflict copies multiply. | ⏳ |
 | PLAT-5 | In a provider-managed folder, conflict copies created by the provider (e.g. `report 2.docx`) MUST be reported as ordinary new files. Ledger MUST NOT merge, rename or delete them on its own. | Ledger must never decide a sync conflict for the user. | 🟡 (A: current behaviour; T planned) |
-| PLAT-6 | Encryption keys stored in the OS keychain MUST be non-synchronizable by default (`kSecAttrSynchronizable = false`). iCloud Keychain sync is opt-in only. | Otherwise keys silently spread to every device on the Apple ID. | ⏳ |
+| PLAT-6 | Encryption keys stored in the OS keychain MUST be non-synchronizable by default (`kSecAttrSynchronizable = false`). iCloud Keychain sync is opt-in only. | Otherwise keys silently spread to every device on the Apple ID. | ⏳ (keychain backend planned behind `keys::KeyBackend`; key file format ready, `specs/formats.md` §10.2) |
 | PLAT-7 | The store MUST be excluded from OS indexing (Spotlight `.metadata_never_index`; Windows Search equivalent). Inclusion in OS backup (Time Machine) MUST be a documented user choice. | Spotlight indexing packs wastes CPU and could expose unencrypted content to system search. | ⏳ |
 | PLAT-8 | (= RES-10) Name collisions under case folding or Unicode normalisation MUST be detected before a restore writes anything. | Restoring a Linux snapshot onto APFS could otherwise silently overwrite one file with another. | ⏳ |
 | PLAT-9 | v1 does not record extended attributes, ACLs or resource forks. Restore MUST NOT remove extended attributes from files it doesn't rewrite. This limitation MUST be documented to users. | Avoids silently dropping Finder tags or quarantine flags on untouched files. | 🟡 (A) |
@@ -167,17 +167,17 @@ These requirements exist because Ledger will run on folders that other software 
 
 ## 12. Encryption (ENC)
 
-All planned; the design is in `ARCHITECTURE.md` §9.
+Optional per repository (`ledger init --encrypt`). Design: `ARCHITECTURE.md` §9; bytes, nonce scheme, key file and vectors: `specs/formats.md` §10; code: `crypto.rs`, `keys.rs`. Tests are in `tests/encryption.rs` unless noted.
 
-| ID | Requirement | Status |
-|---|---|---|
-| ENC-1 | With encryption on, the backend MUST see only ciphertext, keyed object IDs and frame lengths. It MUST NOT see plaintext, file names, directory structure or unkeyed hashes. What leaks (approximate sizes, access patterns) MUST be documented. | ⏳ |
-| ENC-2 | Every encrypted frame MUST be authenticated (AEAD). Any modification MUST fail decryption. Nonces MUST never repeat under one key. | ⏳ |
-| ENC-3 | The repository master key MUST be random (256-bit) and MUST NOT be written to disk in plaintext. It is wrapped by a passphrase (Argon2id) and/or the OS keychain (PLAT-6). | ⏳ |
-| ENC-4 | Object IDs MUST be keyed BLAKE3, so equal plaintext in different repositories has unrelated IDs. Dedup works within a repository only. | ⏳ |
-| ENC-5 | Verified range reads (INT-4) MUST work on encrypted chunks, frame by frame. | ⏳ |
-| ENC-6 | Losing all key wrappings MUST be unrecoverable by design. A recovery key MUST be offered at setup and MUST be shown only once. | ⏳ |
-| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | ⏳ |
+| ID | Requirement | Verify | Status |
+|---|---|---|---|
+| ENC-1 | With encryption on, the backend MUST see only ciphertext, keyed object IDs and frame lengths. It MUST NOT see plaintext, file names, directory structure or unkeyed hashes. What leaks (approximate sizes, access patterns) MUST be documented. | T `no_plaintext_names_or_unkeyed_hashes_reach_the_store` (scans every stored byte and the key file for names, content and unkeyed hashes; an unencrypted control run finds them), `delta_chunks_compose_with_encryption` (base IDs not in clear); leaks documented in `specs/formats.md` §10.8 | ✅ |
+| ENC-2 | Every encrypted frame MUST be authenticated (AEAD). Any modification MUST fail decryption. Nonces MUST never repeat under one key. | T `tampering_any_ciphertext_byte_fails` (every byte of packed objects and headers, sampled frame bytes, frame swaps across and within chunks, outboard nodes), `crypto::seal_open_roundtrip_and_binding`; A: nonce uniqueness argument (synthetic nonces), `specs/formats.md` §10.4 and `crypto.rs` | 🟡 (nonce uniqueness by argument) |
+| ENC-3 | The repository master key MUST be random (256-bit) and MUST NOT be written to disk in plaintext. It is wrapped by a passphrase (Argon2id) and/or the OS keychain (PLAT-6). | T `keys::key_file_roundtrip_and_unlock`, `keys::tampered_wrapping_fails`, `wrong_secrets_fail_cleanly_and_recovery_key_works`; the keychain backend is planned (PLAT-6) | ✅ (passphrase) |
+| ENC-4 | Object IDs MUST be keyed BLAKE3, so equal plaintext in different repositories has unrelated IDs. Dedup works within a repository only. | T `keyed_ids_differ_across_repositories_and_dedup_within_one`, `format_vectors::encrypted_vectors` | ✅ |
+| ENC-5 | Verified range reads (INT-4) MUST work on encrypted chunks, frame by frame. | T `verified_range_reads_on_encrypted_large_chunks`, `outboard::keyed_root_matches_keyed_blake3_and_verifies_ranges` | ✅ |
+| ENC-6 | Losing all key wrappings MUST be unrecoverable by design. A recovery key MUST be offered at setup and MUST be shown only once. | T `wrong_secrets_fail_cleanly_and_recovery_key_works`, CLI `init_encrypt_snapshot_unlock_and_change_passphrase`; A: the recovery key is printed by `init` only and never stored | ✅ |
+| ENC-7 | Metadata that leaves the device (refs, commits, event log) MUST be encrypted under the same scheme. Local `meta.db` MAY stay plaintext, protected by OS disk encryption (documented). | Commits, trees and manifests are encrypted objects (T `encrypted_repository_roundtrip_and_reopen`); `RepoKeys::seal_blob` for refs and events (T `crypto::blobs_roundtrip_and_bind_context`) awaits sync, which does not exist yet; `meta.db` stays local and plaintext (L-8) | 🟡 |
 
 ## 13. Sync (SYNC)
 
@@ -220,6 +220,7 @@ All planned; the design is in `ARCHITECTURE.md` §10.
 | L-5 | Scan cost is linear in file count. At 1M files a no-change re-snapshot takes about 8–11 s, with about 1.4 KB of RAM per file. |
 | L-6 | Power-loss durability (DUR-1, DUR-7) is verified by design review and SIGKILL tests only. A true power-loss test needs a VM-level harness. |
 | L-7 | Hard links are stored and restored as independent files. Sparse files are restored dense. |
+| L-8 | Encrypted repositories protect the *store* only. `meta.db` (scan cache with file names, refs, events) stays plaintext on the device (ENC-7). The passphrase is read from `LEDGER_PASSPHRASE` or a prompt and kept in process memory while ledger runs; `ledger run` removes it from the command's environment, but a process of the same user could still read ledger's memory. Sizes and access patterns leak (`specs/formats.md` §10.8). |
 
 ## 16. Formal verification plan
 
@@ -248,9 +249,9 @@ Every model states the requirement IDs it checks. A model counterexample is a bu
 | ROB | 4 | 2 | 2 | 0 |
 | EFF | 3 | 3 | 0 | 0 |
 | PLAT | 11 | 0 | 4 | 7 |
-| ENC | 7 | 0 | 0 | 7 |
+| ENC | 7 | 5 | 2 | 0 |
 | SYNC | 8 | 0 | 0 | 8 |
 | SRCH | 6 | 0 | 0 | 6 |
-| **Total** | **81** | **34** | **18** | **29** |
+| **Total** | **81** | **39** | **20** | **22** |
 
 Update this table, and each status cell, whenever a requirement's verification changes.
